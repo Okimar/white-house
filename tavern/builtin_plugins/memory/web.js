@@ -193,6 +193,7 @@ export default function setup(t) {
           История: ${diag.history_sent} из ${diag.history_total}${diag.history_dropped ? ` (выпало ${diag.history_dropped})` : ""}.
           Лорбук: ${diag.lore_count} (${diag.lore_tokens} т.).
           Активное вспоминание: ${diag.recall_used ? "да" : diag.recall_error ? "ошибка — " + diag.recall_error : "не запрашивалось"}.</p>
+        ${diag.recall_trace && diag.recall_trace.length > 0 && html`<p class="muted">Инструменты памяти: ${diag.recall_trace.join(" → ")}</p>`}
         ${entries.length > 0 && html`<ul class="memory-diag-list">
           ${entries.map((e, i) => html`<li key=${e.source + i}><span>${e.label || e.source}</span><span class="muted">~${e.tokens} т.</span></li>`)}
         </ul>`}
@@ -465,7 +466,8 @@ export default function setup(t) {
         <button role="tab" aria-selected=${tab === "logs"} onClick=${() => setTab("logs")}>Логи</button>
       </div>
       ${localError && !view && html`<p class="muted" role="alert">${localError}</p>`}
-      ${view && tab === "chapters" && html`<${Chapters} ui=${ui} chatId=${chatId} view=${view} open=${open} setOpen=${setOpen} busy=${busy} call=${call} />`}
+      ${view && tab === "chapters" && html`<${Chapters} ui=${ui} chatId=${chatId} view=${view} open=${open} setOpen=${setOpen} busy=${busy} call=${call}
+        activity=${activity} embedded=${embedded} onCloseWindow=${onCloseWindow} />`}
       ${tab === "layers" && html`<${Layers} ui=${ui} chatId=${chatId} tick=${layersTick + tick} refreshBoard=${refreshBoard} />`}
       ${tab === "threads" && html`<${Threads} ui=${ui} chatId=${chatId} tick=${threadsTick + tick} embedded=${embedded}
         onCloseWindow=${onCloseWindow} refreshBoard=${refreshBoard} />`}
@@ -1226,7 +1228,7 @@ export default function setup(t) {
     </div>`;
   }
 
-  function Chapters({ ui, chatId, view, open, setOpen, busy, call }) {
+  function Chapters({ ui, chatId, view, open, setOpen, busy, call, activity, embedded, onCloseWindow }) {
     const { html, useState } = ui;
     const [number, setNumber] = useState("");
     const [title, setTitle] = useState({});
@@ -1260,16 +1262,31 @@ export default function setup(t) {
       <${Members} ui=${ui} chatId=${chatId} view=${view} busy=${busy} />
       ${view.chapters.length === 0 && html`<p class="muted">Глав пока нет. Сообщений без главы: ${view.open.count}.</p>`}
       <ul class="memory-list">
-        ${view.chapters.map((c) => html`<li key=${c.id} class=${"memory-chapter " + c.state + (c.active ? " working" : "")} data-state=${c.state}>
+        ${view.chapters.map((c) => {
+          const isActive = Boolean(c.active || (activity && activity.chapter_id === c.id));
+          return html`<li key=${c.id} class=${"memory-chapter " + c.state + (isActive ? " working" : "")} data-state=${c.state}>
           <button class="memory-row" aria-expanded=${open === c.id} onClick=${() => setOpen(open === c.id ? "" : c.id)}>
             <span class="memory-row-main"><strong>${c.number ? "Глава " + c.number : "Глава (удалена)"}</strong>
               <span class="muted"> · №${c.first_no}–№${c.last_no}${c.title ? " · " + c.title : ""}</span></span>
-            ${(c.active || c.queued || chip[c.state] || c.locked) && html`<span class=${"memory-state" + (c.active ? " active" : "")}>${c.locked ? "🔒 " : ""}${c.active ? "⏳ в работе…" : c.queued ? `в очереди (#${c.queue_pos || 1})` : (chip[c.state] || "")}</span>`}
+            ${(isActive || c.queued || chip[c.state] || c.locked) && html`<span class=${"memory-state" + (isActive ? " active" : "")}>${c.locked ? "🔒 " : ""}${isActive ? "⏳ в работе…" : c.queued ? `в очереди (#${c.queue_pos || 1})` : (chip[c.state] || "")}</span>`}
           </button>
           ${open === c.id && html`<div class="memory-sheet">
             <p class="muted">${c.count} сообщений. Граница: ${c.reason || "—"}${c.by === "hand" ? " (вручную)" : c.by === "model" ? " (модель)" : ""}.</p>
             <p class="memory-preview">${c.preview}</p>
             <${Summary} ui=${ui} chatId=${chatId} c=${c} busy=${busy} call=${call} />
+            ${c.chunks && c.chunks.length > 0 && html`<details class="memory-diag" data-slot="memory-chunks">
+              <summary>Чанки (${c.chunks.length})</summary>
+              <ul class="memory-chunks-list">
+                ${c.chunks.map((ch) => html`<li key=${ch.id || ch.idx} class="memory-chunk-item">
+                  <div class="memory-chunk-head">
+                    <span><strong>Чанк ${ch.idx}</strong> · №${ch.first_no}–№${ch.last_no} <span class="muted">(${ch.msg_count} сообщ.)</span></span>
+                    ${!embedded && ch.first_id && html`<button type="button" class="memory-link"
+                      onClick=${() => { if (onCloseWindow) onCloseWindow(); t.showMessage({ id: ch.first_id, depth: ch.first_no - 1 }); }}>→ к №${ch.first_no}</button>`}
+                  </div>
+                  <p class="memory-preview">${ch.text}</p>
+                </li>`)}
+              </ul>
+            </details>`}
             <div class="memory-field">
               <input value=${title[c.id] ?? c.title} placeholder="Название главы" aria-label="Название главы"
                 onInput=${(e) => setTitle({ ...title, [c.id]: e.target.value })} />
@@ -1306,7 +1323,8 @@ export default function setup(t) {
                 }}>Удалить</button>`}
             </div>
           </div>`}
-        </li>`)}
+        </li>`;
+        })}
       </ul>
       ${view.chapters.length > 0 && html`<p class="muted">Без главы: ${view.open.count} сообщений (последние).</p>`}
     </div>`;

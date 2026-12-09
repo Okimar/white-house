@@ -14,6 +14,7 @@ v2 design:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from typing import Any
@@ -23,9 +24,9 @@ from tavern.core.llm import StructuredOutputError
 from tavern.core.prompt import estimate_tokens
 from tavern.errors import AppError
 from tavern.plugins.manager import PluginRefused
-from tavern.providers.base import ProviderError
+from tavern.providers.base import ChatMessage, ProviderError
 
-from . import chapters, pieces, prompts, work
+from . import chapters, diaglog, pieces, prompts, store, work
 
 log = logging.getLogger(__name__)
 
@@ -35,7 +36,9 @@ RECALL_MAX_CHAPTERS = 3
 RECALL_MAX_FACES = 4
 RECALL_MAX_THREADS = 6
 RECALL_MSG_TOKENS = 1200
-RECALL_TIMEOUT = 12.0
+RECALL_CHUNK_TOKENS = 1400
+RECALL_TIMEOUT = 45.0
+MAX_RECALL_STEPS = 4
 
 _MD_STRIP = re.compile(r"[#*_`>]+")
 _CODE_NUM = re.compile(r"^[CFT](\d+)$", re.IGNORECASE)
@@ -146,12 +149,63 @@ def _chapter_summary_extra(p: chapters.Placed, num: int, sums: dict[str, dict[st
     )
 
 
+def _as_int(v: Any) -> int | None:
+    try:
+        return int(str(v).strip().lstrip("№#").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _chapter_chunks_extra(p: chapters.Placed, num: int, saved_chunks: list[dict[str, Any]],
+                          wanted: list[int] | None = None) -> Extra | None:
+    if not saved_chunks:
+        return None
+    if wanted:
+        want_set = set(wanted)
+        picked = [ch for ch in saved_chunks if ch["idx"] in want_set]
+    else:
+        picked = list(saved_chunks)
+    if not picked:
+        picked = list(saved_chunks[:2])
+    lines = [
+        f"Чанк {ch['idx']} (№{ch['first_no']}–№{ch['last_no']}): {ch['text']}"
+        for ch in picked
+    ]
+    body = prompts.shorten("\n\n".join(lines), RECALL_CHUNK_TOKENS)
+    idxs = ",".join(str(ch["idx"]) for ch in picked)
+    return Extra(
+        text=f"[Память: Глава {num}, чанки #{idxs}]\n{body}",
+        source=f"plugin:memory:recall:chunks:{p.row['id']}:{idxs}",
+        label=f"Вспомнено: Глава {num} (чанки #{idxs})",
+        place="memory",
+        drop_rank=62,
+    )
+
+
+def _range_messages_extra(history: list[dict[str, Any]], from_no: int, to_no: int) -> Extra | None:
+    lo, hi = (from_no, to_no) if from_no <= to_no else (to_no, from_no)
+    picked = [m for m in history if pieces.eligible(m) and lo <= chapters.number_of(m) <= hi]
+    if not picked:
+        return None
+    lines = prompts.thread_lines(picked, "Пользователь", max_tokens=RECALL_MSG_TOKENS)
+    if not lines:
+        return None
+    return Extra(
+        text=f"[Память: точные сообщения №{lo}–№{hi}]\n" + "\n".join(lines),
+        source=f"plugin:memory:recall:range:{lo}:{hi}",
+        label=f"Вспомнено: сообщения №{lo}–№{hi}",
+        place="memory",
+        drop_rank=63,
+    )
+
+
 async def active_recall(api: Any, job: Any, history: list[dict[str, Any]],
                         placed_rows: list[chapters.Placed], sums: dict[str, dict[str, Any]],
                         active_faces: list[dict[str, Any]], active_threads: list[tuple[dict[str, Any], Any]],
                         scan: list[str]) -> dict[str, Any]:
-    """Optional fast JSON lookup before replying: returns recalled chapter extras + face/thread ids."""
-    empty = {"extras": [], "chapter_ids": set(), "face_ids": set(), "thread_ids": set(), "used": False, "error": ""}
+    """Autonomous 3-level drill-down retriever (Глава -> Чанки -> Исходные сообщения) before replying."""
+    empty = {"extras": [], "chapter_ids": set(), "face_ids": set(), "thread_ids": set(),
+             "used": False, "error": "", "trace": []}
     if not api.settings.get("recall", True):
         return empty
     live_chapters = [(num, p) for num, p in enumerate(placed_rows, 1) if p.row["state"] != "deleted"]
@@ -163,13 +217,18 @@ async def active_recall(api: Any, job: Any, history: list[dict[str, Any]],
     recent = [f"• {' '.join(t.split())[:350]}" for t in scan[-4:] if t and t.strip()]
     if not recent:
         return empty
+    chat_id = job.chat["id"]
+    chunks_map = store.chunks_by_chapter(api.ctx.db, chat_id)
+
     c_lines: list[str] = []
     for idx, (num, p) in enumerate(live_chapters, 1):
         first_no = chapters.number_of(history[p.lo])
         last_no = chapters.number_of(history[p.hi])
         title = p.row.get("title") or ""
         gist = _chapter_gist(p, sums, history)
-        c_lines.append(f"C{idx}: Глава {num} (№{first_no}–{last_no})" + (f" «{title}»" if title else "") +
+        ch_n = len(chunks_map.get(p.row["id"]) or [])
+        ch_part = f", чанков: {ch_n}" if ch_n else ""
+        c_lines.append(f"C{idx}: Глава {num} (№{first_no}–{last_no}{ch_part})" + (f" «{title}»" if title else "") +
                        (f" — {gist}" if gist else ""))
     f_lines = [
         f"F{idx}: {f['name']}" + (f" ({', '.join(f['aliases'])})" if f.get("aliases") else "")
@@ -179,20 +238,96 @@ async def active_recall(api: Any, job: Any, history: list[dict[str, Any]],
         f"T{idx}: [{row['kind']}] «{' '.join((row['quote'] or '').split())[:90]}»"
         for idx, (row, _) in enumerate(active_threads, 1)
     ]
-    messages = prompts.recall_messages(recent, c_lines, f_lines, t_lines)
-    chat_id = job.chat["id"]
+
+    clients = work.Clients(api, chat_id, background=False)
+    budget = clients.input_budget("recall")
+    convo = prompts.recall_messages(recent, c_lines, f_lines, t_lines, max_tokens=budget)
+    trace: list[str] = []
+    read_ranges: list[tuple[int, int]] = []
+    value: dict[str, Any] = {}
+
+    def _run_tool(call: dict[str, Any]) -> str:
+        tool = str(call.get("tool") or "").strip().lower()
+        if tool == "read_chapter":
+            idx = _index_num(call.get("chapter"), len(live_chapters))
+            if idx is None:
+                return "read_chapter: unknown chapter code"
+            num, p = live_chapters[idx - 1]
+            cid = p.row["id"]
+            trace.append(f"read_chapter(Гл.{num})")
+            diaglog.info(api, "recall", "tool", f"Инструмент read_chapter(Гл.{num})", chat_id=chat_id)
+            summary_txt = (sums.get(cid) or {}).get("text") or _chapter_gist(p, sums, history) or "(пересказа нет)"
+            saved = chunks_map.get(cid) or []
+            if saved:
+                ch_index = "\n".join(
+                    f"  - Чанк {ch['idx']} (сообщения №{ch['first_no']}–№{ch['last_no']}, {ch['msg_count']} сообщ.)"
+                    for ch in saved
+                )
+            else:
+                ch_index = f"  (чанков нет; диапазон главы: №{chapters.number_of(history[p.lo])}–№{chapters.number_of(history[p.hi])})"
+            return f"[read_chapter C{idx} / Глава {num}]\nСклейка (пересказ):\n{summary_txt}\n\nЧанки главы:\n{ch_index}"
+
+        if tool == "read_chunks":
+            idx = _index_num(call.get("chapter"), len(live_chapters))
+            if idx is None:
+                return "read_chunks: unknown chapter code"
+            num, p = live_chapters[idx - 1]
+            saved = chunks_map.get(p.row["id"]) or []
+            raw_list = call.get("chunks") or []
+            wanted = [n for n in (_as_int(x) for x in raw_list) if n is not None]
+            picked = [ch for ch in saved if not wanted or ch["idx"] in wanted]
+            idxs_str = ",".join(f"#{ch['idx']}" for ch in picked) or "all"
+            trace.append(f"read_chunks(Гл.{num}: {idxs_str})")
+            diaglog.info(api, "recall", "tool", f"Инструмент read_chunks(Гл.{num}: {idxs_str})", chat_id=chat_id)
+            if not picked:
+                return f"[read_chunks C{idx} / Глава {num}]: нет сохранённых чанков (диапазон главы №{chapters.number_of(history[p.lo])}–№{chapters.number_of(history[p.hi])})."
+            blocks = [
+                f"Чанк {ch['idx']} [ссылка на исходные сообщения: №{ch['first_no']}–№{ch['last_no']}]:\n{ch['text']}"
+                for ch in picked
+            ]
+            return f"[read_chunks C{idx} / Глава {num}]\n" + prompts.shorten("\n\n".join(blocks), RECALL_CHUNK_TOKENS)
+
+        if tool == "read_messages":
+            lo = _as_int(call.get("from_no"))
+            hi = _as_int(call.get("to_no"))
+            if lo is None or hi is None:
+                return "read_messages: need from_no and to_no"
+            if hi < lo:
+                lo, hi = hi, lo
+            trace.append(f"read_messages(№{lo}–№{hi})")
+            read_ranges.append((lo, hi))
+            diaglog.info(api, "recall", "tool", f"Инструмент read_messages(№{lo}–№{hi})", chat_id=chat_id)
+            picked = [m for m in history if pieces.eligible(m) and lo <= chapters.number_of(m) <= hi]
+            if not picked:
+                return f"[read_messages №{lo}–№{hi}]: сообщений в этом диапазоне не найдено."
+            lines = prompts.thread_lines(picked, "Пользователь", max_tokens=RECALL_MSG_TOKENS)
+            return f"[read_messages №{lo}–№{hi}]\n" + "\n".join(lines)
+
+        return f"Unknown tool: {tool}"
+
     try:
-        clients = work.Clients(api, chat_id, background=False)
         llm = clients.get("recall")
-        value = await asyncio.wait_for(llm.generate_json(messages, schema=prompts.RECALL_SCHEMA), timeout=RECALL_TIMEOUT)
+        for step in range(MAX_RECALL_STEPS):
+            value = await asyncio.wait_for(llm.generate_json(convo, schema=prompts.RECALL_SCHEMA), timeout=RECALL_TIMEOUT)
+            calls = [c for c in (value.get("calls") or []) if isinstance(c, dict)]
+            if not calls or value.get("done") is True or step == MAX_RECALL_STEPS - 1:
+                break
+            results = [_run_tool(c) for c in calls[:3]]
+            convo = [
+                *convo,
+                ChatMessage("assistant", json.dumps(value, ensure_ascii=False)),
+                ChatMessage("user", "\n\n".join(results) + "\n\nDecide next: call another tool (`done: false`) to dig deeper, or finish (`done: true`) with your final `chapters`, `faces`, `threads` selection."),
+            ]
     except (PluginRefused, ProviderError, StructuredOutputError, AppError, asyncio.TimeoutError) as exc:
         msg = str(exc).strip()[:160] or exc.__class__.__name__
         log.debug("Memory active recall skipped for chat %s: %s", chat_id, msg)
-        return {**empty, "error": msg}
+        diaglog.warn(api, "recall", "err", f"Active recall пропущен: {msg}", chat_id=chat_id, error=msg)
+        return {**empty, "error": msg, "trace": trace}
     except Exception as exc:  # noqa: BLE001 - recall must never block chat reply
         msg = str(exc).strip()[:160] or exc.__class__.__name__
         log.warning("Memory active recall error for chat %s: %s", chat_id, msg)
-        return {**empty, "error": msg}
+        diaglog.warn(api, "recall", "err", f"Active recall ошибка: {msg}", chat_id=chat_id, error=msg)
+        return {**empty, "error": msg, "trace": trace}
 
     extras: list[Extra] = []
     chapter_ids: set[str] = set()
@@ -209,12 +344,22 @@ async def active_recall(api: Any, job: Any, history: list[dict[str, Any]],
         mode = str(item.get("mode") or "summary").strip().lower()
         extra = None
         if mode == "messages":
-            extra = _chapter_messages_extra(p, num, history, item.get("from_no"), item.get("to_no"))
+            extra = _chapter_messages_extra(p, num, history, _as_int(item.get("from_no")), _as_int(item.get("to_no")))
+        elif mode == "chunks":
+            wanted = [n for n in (_as_int(x) for x in (item.get("chunks") or [])) if n is not None]
+            extra = _chapter_chunks_extra(p, num, chunks_map.get(cid) or [], wanted)
         if extra is None:
             extra = _chapter_summary_extra(p, num, sums, history)
         if extra is not None:
             extras.append(extra)
             chapter_ids.add(cid)
+
+    # If the model read exact message ranges via `read_messages` and finished without listing them in `chapters`, include them.
+    if not extras and read_ranges:
+        for lo, hi in read_ranges[:2]:
+            ex = _range_messages_extra(history, lo, hi)
+            if ex is not None:
+                extras.append(ex)
 
     face_ids: set[str] = set()
     for code in (value.get("faces") or [])[:RECALL_MAX_FACES]:
@@ -228,6 +373,9 @@ async def active_recall(api: Any, job: Any, history: list[dict[str, Any]],
         if idx is not None:
             thread_ids.add(active_threads[idx - 1][0]["id"])
 
+    if trace or extras:
+        diaglog.info(api, "recall", "done", f"Recall завершён: блоков={len(extras)}",
+                     chat_id=chat_id, trace=" -> ".join(trace))
     return {
         "extras": extras,
         "chapter_ids": chapter_ids,
@@ -235,4 +383,5 @@ async def active_recall(api: Any, job: Any, history: list[dict[str, Any]],
         "thread_ids": thread_ids,
         "used": True,
         "error": "",
+        "trace": trace,
     }

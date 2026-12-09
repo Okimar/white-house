@@ -411,6 +411,9 @@ async def summary_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: 
         api.notify("chapters", chat_id=chat_id)
         return res
     store.put_summary(ctx.db, chat_id, row["id"], result["summary"], digest, by="auto")
+    chunks_data = result.get("chunks") or []
+    if chunks_data:
+        store.replace_chunks(ctx.db, chat_id, row["id"], chunks_data)
     title = row["title"] or result["title"][:120]
     gist = result.get("gist") or row.get("gist") or ""
     store.put_chapters(ctx.db, [{**row, "title": title, "gist": gist[:240], "content_hash": digest,
@@ -419,7 +422,7 @@ async def summary_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: 
     if row["id"] in forced:
         storage.set("force", [i for i in forced if i != row["id"]])
     diaglog.info(api, "summary", "ok", f"Пересказ главы {chap_no} готов: {title}",
-                 chat_id=chat_id, chapter_id=row["id"], chapter_no=chap_no)
+                 chat_id=chat_id, chapter_id=row["id"], chapter_no=chap_no, chunks=len(chunks_data))
     api.notify("chapters", chat_id=chat_id)
     return "done", wait, ""
 

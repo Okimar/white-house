@@ -161,7 +161,7 @@ async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, pr
         if on_shrink is not None:
             on_shrink(new_b)
 
-    async def single_pass(pass_budget: int) -> dict[str, str]:
+    async def single_pass(pass_budget: int) -> dict[str, Any]:
         value = await ask_with_shrink(
             llm,
             lambda note, b: prompts.summary_messages(messages, previous, target, note, max_tokens=b),
@@ -169,7 +169,16 @@ async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, pr
         )
         text = str(value["summary"]).strip()
         gist = str(value.get("gist") or "").strip() or prompts.default_gist(text)
-        return {"title": str(value.get("title") or "").strip(), "gist": gist[:240], "summary": text}
+        one_chunk = [{
+            "idx": 1,
+            "first_id": messages[0]["id"],
+            "last_id": messages[-1]["id"],
+            "first_no": chapters.number_of(messages[0]),
+            "last_no": chapters.number_of(messages[-1]),
+            "msg_count": len(messages),
+            "text": text,
+        }] if messages else []
+        return {"title": str(value.get("title") or "").strip(), "gist": gist[:240], "summary": text, "chunks": one_chunk}
 
     if total_tokens <= int(effective * 0.72) or len(messages) <= 2:
         try:
@@ -189,6 +198,7 @@ async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, pr
         return await single_pass(effective)
 
     notes: list[str] = []
+    saved_chunks: list[dict[str, Any]] = []
     queue: list[list[dict[str, Any]]] = list(chunks)
     done_idx = 0
     while queue:
@@ -211,7 +221,17 @@ async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, pr
                 queue = [chunk[:mid], chunk[mid:], *queue]
                 continue
             raise
-        notes.append(str(val["notes"]).strip())
+        note_text = str(val["notes"]).strip()
+        notes.append(note_text)
+        saved_chunks.append({
+            "idx": done_idx + 1,
+            "first_id": chunk[0]["id"],
+            "last_id": chunk[-1]["id"],
+            "first_no": chapters.number_of(chunk[0]),
+            "last_no": chapters.number_of(chunk[-1]),
+            "msg_count": len(chunk),
+            "text": note_text,
+        })
         done_idx += 1
 
     if on_progress is not None:
@@ -223,7 +243,7 @@ async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, pr
     )
     text = str(merged["summary"]).strip()
     gist = str(merged.get("gist") or "").strip() or prompts.default_gist(text)
-    return {"title": str(merged.get("title") or "").strip(), "gist": gist[:240], "summary": text}
+    return {"title": str(merged.get("title") or "").strip(), "gist": gist[:240], "summary": text, "chunks": saved_chunks}
 
 
 FAILURES = (AppError, ProviderError, StructuredOutputError)

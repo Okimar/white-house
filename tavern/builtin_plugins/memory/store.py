@@ -17,7 +17,7 @@ from tavern.util.ids import new_id, now_iso
 
 from .pieces import Spec
 
-PIECES, VECTORS, CHATS = "p_memory_pieces", "p_memory_vectors", "p_memory_chats"
+PIECES, VECTORS, CHATS, CHUNKS = "p_memory_pieces", "p_memory_vectors", "p_memory_chats", "p_memory_chunks"
 
 
 # -- per-chat switch -------------------------------------------------------------------------------
@@ -868,3 +868,71 @@ def all_memory_chats(db: Database) -> list[dict[str, Any]]:
             "memory_model_name": str(settings.get("memory_model_name") or ""),
         })
     return out
+
+
+# -- saved per-chapter summary chunks (Глава -> Чанки -> Сообщения) --------------------------------
+
+
+def replace_chunks(db: Database, chat_id: str, chapter_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Atomically replace all saved summary chunks for `(chat_id, chapter_id)`."""
+    now = now_iso()
+    saved: list[dict[str, Any]] = []
+    with db.transaction() as conn:
+        conn.execute(f"DELETE FROM {CHUNKS} WHERE chat_id = ? AND chapter_id = ?", (chat_id, chapter_id))
+        for i, item in enumerate(items, 1):
+            row = {
+                "id": new_id(),
+                "chat_id": chat_id,
+                "chapter_id": chapter_id,
+                "idx": int(item.get("idx") or i),
+                "first_id": str(item.get("first_id") or ""),
+                "last_id": str(item.get("last_id") or ""),
+                "first_no": int(item.get("first_no") or 0),
+                "last_no": int(item.get("last_no") or 0),
+                "msg_count": int(item.get("msg_count") or 0),
+                "text": str(item.get("text") or "").strip(),
+                "created_at": str(item.get("created_at") or now),
+            }
+            if not row["text"]:
+                continue
+            conn.execute(
+                f"INSERT INTO {CHUNKS} (id, chat_id, chapter_id, idx, first_id, last_id, first_no, last_no, "
+                "msg_count, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (row["id"], row["chat_id"], row["chapter_id"], row["idx"], row["first_id"], row["last_id"],
+                 row["first_no"], row["last_no"], row["msg_count"], row["text"], row["created_at"]),
+            )
+            saved.append(row)
+    return saved
+
+
+def chapter_chunks(db: Database, chat_id: str, chapter_id: str = "") -> list[dict[str, Any]]:
+    """Saved chunks for one chapter (or all chapters of `chat_id`), ordered by `idx`."""
+    if chapter_id:
+        rows = db.fetchall(
+            f"SELECT id, chat_id, chapter_id, idx, first_id, last_id, first_no, last_no, msg_count, text, created_at "
+            f"FROM {CHUNKS} WHERE chat_id = ? AND chapter_id = ? ORDER BY idx",
+            (chat_id, chapter_id),
+        )
+    else:
+        rows = db.fetchall(
+            f"SELECT id, chat_id, chapter_id, idx, first_id, last_id, first_no, last_no, msg_count, text, created_at "
+            f"FROM {CHUNKS} WHERE chat_id = ? ORDER BY chapter_id, idx",
+            (chat_id,),
+        )
+    return [
+        {
+            "id": r["id"], "chat_id": r["chat_id"], "chapter_id": r["chapter_id"], "idx": int(r["idx"]),
+            "first_id": r["first_id"], "last_id": r["last_id"],
+            "first_no": int(r["first_no"]), "last_no": int(r["last_no"]),
+            "msg_count": int(r["msg_count"]), "text": r["text"], "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+
+
+def chunks_by_chapter(db: Database, chat_id: str) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {}
+    for ch in chapter_chunks(db, chat_id):
+        out.setdefault(ch["chapter_id"], []).append(ch)
+    return out
+

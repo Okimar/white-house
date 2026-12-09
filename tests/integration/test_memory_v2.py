@@ -286,3 +286,50 @@ async def test_resummarize_all_bulk_reset_and_versions_count(client, ctx, fake_l
     assert cleared["cleared"] >= 1
 
 
+async def test_saved_chunks_and_3level_autonomous_recall_drilldown(client, ctx, fake_llm):
+    """Chapters persist their chunks (`p_memory_chunks`) and Active Recall autonomously drills down:
+    `read_chapter` -> `read_chunks` -> `read_messages` -> injects verbatim messages & records `recall_trace`."""
+    from tavern.builtin_plugins.memory import store as mem_store
+
+    _, chat_id, ids = await chapter_chat(client, ctx, fake_llm, 18, {12: "*** Глава 2"}, run=True)
+    ctx.chats.set_content(ids[5], "Тайный пароль от двери подвала: семь белых лилий.")
+    await models_on(client, summaries=True, recall=True)
+
+    # Save 2 chunks for Chapter 1 directly via store (same shape summaries.summarize produces)
+    v0 = await view(client, chat_id)
+    chap1 = v0["chapters"][0]
+    mem_store.put_summary(ctx.db, chat_id, chap1["id"], "Герои нашли тайный вход в архиве.", "h1", by="auto")
+    mem_store.replace_chunks(ctx.db, chat_id, chap1["id"], [
+        {"idx": 1, "first_id": ids[0], "last_id": ids[3], "first_no": 1, "last_no": 4, "msg_count": 4,
+         "text": "Встреча в башне и осмотр обсидианового зала."},
+        {"idx": 2, "first_id": ids[4], "last_id": ids[7], "first_no": 5, "last_no": 8, "msg_count": 4,
+         "text": "Упомянут тайный пароль от двери подвала."},
+    ])
+    v1 = await view(client, chat_id)
+    assert len(v1["chapters"][0]["chunks"]) == 2
+    assert v1["chapters"][0]["chunks"][1]["first_no"] == 5 and v1["chapters"][0]["chunks"][1]["last_no"] == 8
+
+    # Simulate autonomous 3-level drill-down during chat reply:
+    # Step 1: read_chapter -> Step 2: read_chunks -> Step 3: read_messages -> Step 4: done=True -> Reply
+    memory_module().WAKE_DELAY = 60
+    fake_llm.queue(json.dumps({"done": False, "calls": [{"tool": "read_chapter", "chapter": "C1"}]}))
+    fake_llm.queue(json.dumps({"done": False, "calls": [{"tool": "read_chunks", "chapter": "C1", "chunks": [2]}]}))
+    fake_llm.queue(json.dumps({"done": False, "calls": [{"tool": "read_messages", "from_no": 5, "to_no": 7}]}))
+    fake_llm.queue(json.dumps({"done": True, "chapters": [{"id": "C1", "mode": "messages", "from_no": 5, "to_no": 7}],
+                               "faces": [], "threads": []}))
+    fake_llm.queue("Пароль — семь белых лилий.")
+
+    r = await client.post(f"/api/chats/{chat_id}/send", json={"text": "Какой был пароль от подвала?"})
+    assert r.status_code == 202, r.text
+    await asyncio.wait([ctx.runs.get(r.json()["run_id"]).task], timeout=10)
+
+    final_prompt = json.dumps(fake_llm.requests[-1]["messages"], ensure_ascii=False)
+    assert "семь белых лилий" in final_prompt
+    st = await view(client, chat_id, "state")
+    trace = st["last_inject"]["recall_trace"]
+    assert any("read_chapter" in t for t in trace)
+    assert any("read_chunks" in t for t in trace)
+    assert any("read_messages" in t for t in trace)
+
+
+

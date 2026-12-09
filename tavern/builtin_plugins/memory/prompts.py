@@ -529,42 +529,59 @@ def face_messages(lines: list[str], main: list[str], known: list[dict[str, Any]]
     return [ChatMessage("system", system), ChatMessage("user", text)], scene
 
 
-# -- Active Recall (pre-reply memory lookup) -------------------------------------------------------
+# -- Active Recall (3-level autonomous drill-down: Глава -> Чанки -> Сообщения) --------------------
 
 RECALL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "done": {"type": "boolean"},
+        "calls": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string"},
+                "chapter": {"type": "string"},
+                "chunks": {"type": "array", "items": _NUMBER},
+                "from_no": _NUMBER,
+                "to_no": _NUMBER,
+            },
+            "required": ["tool"],
+        }},
         "chapters": {"type": "array", "items": {
             "type": "object",
             "properties": {
                 "id": {"type": "string"},
                 "mode": {"type": "string"},
+                "chunks": {"type": "array", "items": _NUMBER},
                 "from_no": _NUMBER,
                 "to_no": _NUMBER,
             },
-            "required": ["id", "mode"],
+            "required": ["id"],
         }},
         "faces": {"type": "array", "items": {"type": "string"}},
         "threads": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["chapters", "faces", "threads"],
+    "additionalProperties": False,
 }
 
 
 def recall_messages(recent: list[str], chapter_index: list[str], face_list: list[str],
-                    thread_list: list[str]) -> list[ChatMessage]:
-    """Compact prompt asking the memory model which chapters/message ranges, faces, and threads to load for this reply."""
+                    thread_list: list[str], *, max_tokens: int = MAX_INPUT_TOKENS) -> list[ChatMessage]:
+    """Prompt for the autonomous 3-level memory retriever (Глава -> Чанки -> Исходные сообщения)."""
     system = "\n".join([
-        "You are the memory retriever for a roleplay chat. Given the latest conversation lines and an index of past "
-        "chapters, side characters (faces), and active commitments/threads, pick ONLY what is needed for the next reply.",
-        "For chapters (by code C1, C2...):",
-        "- mode=\"summary\": load the chapter's summary (good for general context).",
-        "- mode=\"messages\" with `from_no` and `to_no`: load the EXACT verbatim dialogue messages from that range "
-        "(use when exact wording, details, numbers, or a specific exchange matters).",
-        "Pick at most 3 chapters, 4 faces (F1...), and 6 threads (T1...). If nothing past is needed, return empty lists.",
-        'Answer as JSON: {"chapters": [{"id": "C1", "mode": "messages", "from_no": 12, "to_no": 16}], '
-        '"faces": ["F1"], "threads": ["T1"]}.',
+        "You are the autonomous memory navigator for a roleplay chat. YOU decide what past information is needed "
+        "for the next reply and HOW DEEPLY to inspect it (3 levels: Chapter summary -> Chapter chunks -> Verbatim messages).",
+        "Available tools (put in `calls` with `done: false` to inspect before deciding):",
+        "1. `read_chapter`: {\"tool\": \"read_chapter\", \"chapter\": \"C1\"} — reads the chapter's merged summary AND lists its saved chunks (#1, #2...) with their message number ranges.",
+        "2. `read_chunks`: {\"tool\": \"read_chunks\", \"chapter\": \"C1\", \"chunks\": [1, 2]} — reads the full text of those chunks AND gives exact message links (№from–№to) for each chunk.",
+        "3. `read_messages`: {\"tool\": \"read_messages\", \"from_no\": 7, \"to_no\": 12} — reads the EXACT verbatim dialogue messages from that range.",
+        "Workflow:",
+        "- If nothing from the past is needed, finish immediately: {\"done\": true, \"chapters\": [], \"faces\": [], \"threads\": []}.",
+        "- If a chapter looks relevant, call `read_chapter`. If its merged summary is enough, finish with `done: true` and `chapters: [{\"id\": \"C1\", \"mode\": \"summary\"}]`.",
+        "- If the merged summary lacks detail, call `read_chunks` for the relevant chunks. If chunk text is enough, finish with `chapters: [{\"id\": \"C1\", \"mode\": \"chunks\", \"chunks\": [2]}]`.",
+        "- If exact wording, quotes, numbers, or subtle details matter, follow the chunk's message link with `read_messages` and finish with `chapters: [{\"id\": \"C1\", \"mode\": \"messages\", \"from_no\": 7, \"to_no\": 12}]`.",
+        "Pick at most 3 chapters, 4 faces (F1...), and 6 threads (T1...). Answer strictly as JSON.",
     ])
+    cap = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
     parts = ["Latest messages:\n" + "\n".join(recent)]
     if chapter_index:
         parts.append("Chapters index:\n" + "\n".join(chapter_index))
@@ -572,4 +589,5 @@ def recall_messages(recent: list[str], chapter_index: list[str], face_list: list
         parts.append("Side characters (faces):\n" + "\n".join(face_list))
     if thread_list:
         parts.append("Active commitments / threads:\n" + "\n".join(thread_list))
-    return [ChatMessage("system", system), ChatMessage("user", "\n\n".join(parts))]
+    user_text = shorten("\n\n".join(parts), max(200, cap - estimate_tokens(system) - 220))
+    return [ChatMessage("system", system), ChatMessage("user", user_text)]

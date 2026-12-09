@@ -99,3 +99,7 @@
 .memory-log-lvl.WARN { background: color-mix(in srgb, #d99b26 22%, transparent); color: #d99b26; }
 .memory-log-lvl.ERROR { background: color-mix(in srgb, var(--danger, #c64646) 22%, transparent); color: var(--danger, #c64646); }
 .memory-log-meta { color: var(--muted); font-size: 12px; }
+.memory-chunks-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.memory-chunk-item { border-top: 1px solid var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.memory-chunk-item:first-child { border-top: 0; padding-top: 0; }
+.memory-chunk-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }

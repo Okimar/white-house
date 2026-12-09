@@ -212,6 +212,7 @@ async def contribute(api: Any, cache: store.VectorCache, job: Any, pending: dict
             "hits": remember,
             "recall_used": recalled["used"],
             "recall_error": recalled["error"],
+            "recall_trace": recalled.get("trace") or [],
             "history_total": sum(1 for m in history if not m.get("exclude_from_prompt")),
             "max_context_tokens": int(job.max_context_tokens or 0),
         }
@@ -251,6 +252,7 @@ def record_hits(api: Any, job: Any, pending: dict[str, Any]) -> None:
         "memory_entries": memory_entries,
         "recall_used": bool(found.get("recall_used")),
         "recall_error": str(found.get("recall_error") or ""),
+        "recall_trace": list(found.get("recall_trace") or []),
         "extras_dropped": extras_dropped,
     })
 

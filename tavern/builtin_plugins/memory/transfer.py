@@ -59,6 +59,7 @@ def export(api: Any, chat_id: str) -> dict[str, Any] | None:
     return {
         "version": VERSION, "enabled": row["enabled"], "settings": row["settings"],
         "chapters": [{k: c[k] for k in CHAPTER_COPY} for c in store.chapter_rows(db, chat_id)],
+        "chunks": store.chapter_chunks(db, chat_id),
         "texts": texts,
         "members": [{"character_id": k, **v} for k, v in flags.items()],
         "threads": [{k: t[k] for k in THREAD_COPY} for t in store.thread_rows(db, chat_id)],
@@ -130,6 +131,18 @@ def import_data(api: Any, chat_id: str, data: dict[str, Any], id_map: dict[str, 
                      "created_at": old.get("created_at") or now_iso(), "updated_at": old.get("updated_at") or now_iso()})
     if rows:
         store.put_chapters(db, rows)
+    by_new_chap: dict[str, list[dict[str, Any]]] = {}
+    for ch in data.get("chunks") or []:
+        if not isinstance(ch, dict):
+            continue
+        new_cid = chapter_map.get(str(ch.get("chapter_id") or ""))
+        first_m, last_m = mid(ch.get("first_id")), mid(ch.get("last_id"))
+        if new_cid and first_m and last_m and ch.get("text"):
+            by_new_chap.setdefault(new_cid, []).append({
+                **ch, "first_id": first_m, "last_id": last_m,
+            })
+    for new_cid, items in by_new_chap.items():
+        store.replace_chunks(db, chat_id, new_cid, items)
     store.set_enabled(db, chat_id, bool(data.get("enabled")))
     if isinstance(data.get("settings"), dict) and data["settings"]:
         db.execute(f"UPDATE {store.CHATS} SET settings = ? WHERE chat_id = ?",

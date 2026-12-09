@@ -13,7 +13,9 @@ ACTIONS: dict[str, tuple[str, bool, str]] = {
     "chat_model_set": ("{chat_id, connection_id?, model?} -> override memory provider/model for this chat only",
                        False, ""),
     "chapters": ("{chat_id} -> chapters of the open branch: id, number, first_no..last_no, title, gist, state, "
-                 "summary, locked, plot, members' flags, job", True, ""),
+                 "summary, chunks, locked, plot, members' flags, job", True, ""),
+    "chapter_chunks": ("{chat_id, chapter_id} -> saved summary chunks of a chapter with exact message-range links",
+                       True, ""),
     "split": ("{chat_id, number} -> a new chapter starts at that message number", False, ""),
     "merge": ("{chat_id, chapter_id} -> joins the chapter with the next one", False, ""),
     "move_border": ("{chat_id, chapter_id, number} -> the chapter now starts at that message number", False, ""),

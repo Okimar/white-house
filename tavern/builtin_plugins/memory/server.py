@@ -188,6 +188,7 @@ def setup(api: Any) -> None:
         chapters.refresh(db, chat_id, path)
         rows = chapters.placed(store.chapter_rows(db, chat_id), path)
         sums = store.current_summaries(db, chat_id)
+        chunks_map = store.chunks_by_chapter(db, chat_id)
         forced = set(api.storage(chat_id).get("force", []))
         activity = diaglog.get_activity(chat_id)
         active_id = str(activity.get("chapter_id") or "") if activity else ""
@@ -232,6 +233,7 @@ def setup(api: Any) -> None:
                 "queued": is_queued,
                 "queue_pos": q_pos if is_queued else 0,
                 "versions_count": ver_counts.get(p.row["id"], 0),
+                "chunks": chunks_map.get(p.row["id"], []),
             })
         open_part = [m for m in path[chapters.open_start(rows):] if pieces.eligible(m)]
         return {
@@ -306,6 +308,7 @@ def setup(api: Any) -> None:
         return found
 
     reg("chapters", view)
+    reg("chapter_chunks", lambda p: {"chunks": store.chapter_chunks(db, _chat_id(p), _text(p, "chapter_id"))})
     reg("split", hand(lambda c, path, p, st, me: chapters.split(db, st, c, path, _message(p, path), me)))
     reg("merge", hand(lambda c, path, p, st, me: chapters.merge(db, st, c, path, _text(p, "chapter_id"), me)))
     reg("move_border", hand(lambda c, path, p, st, me: chapters.move_border(
