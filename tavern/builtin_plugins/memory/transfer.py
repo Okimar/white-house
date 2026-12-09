@@ -30,8 +30,8 @@ from . import chapters, store
 
 VERSION = 1
 FACE_PREFIX = store.FACE_PREFIX
-CHAPTER_COPY = ("id", "first_id", "last_id", "title", "state", "content_hash", "participants", "whole", "border_by",
-                "reason", "tries", "created_at", "updated_at", "error", "failed_at")
+CHAPTER_COPY = ("id", "first_id", "last_id", "title", "gist", "state", "content_hash", "participants", "whole",
+                "border_by", "reason", "tries", "created_at", "updated_at", "error", "failed_at")
 THREAD_COPY = tuple(k for k in store.THREAD_FIELDS if k != "chat_id")
 
 
@@ -235,6 +235,8 @@ def _import_threads(api: Any, chat_id: str, data: dict[str, Any], mid: Any, chap
                "chapter_id": chapter_map.get(old.get("chapter_id") or "", ""),
                "importance": int(old.get("importance") or 2), "keywords": list(old.get("keywords") or []),
                "made_by": old.get("made_by") or "auto", "locked": bool(old.get("locked")),
+               "lock_status": bool(old.get("lock_status")),
+               "pinned": bool(old.get("pinned", old.get("kind") == "vow")),
                "deleted": bool(old.get("deleted")), "created_at": old.get("created_at") or now_iso(),
                "updated_at": old.get("updated_at") or now_iso()}
         store.put_thread(db, row)

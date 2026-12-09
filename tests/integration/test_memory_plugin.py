@@ -419,7 +419,7 @@ async def test_without_an_embedding_connection_nothing_is_vectorized_and_the_job
     await idle(ctx, chat_id)
     assert fake_llm.embedding_requests == []
     state = await state_of(client, chat_id)
-    assert state["enabled"] is True and state["connected"] is False and state["pieces"] == 4 and state["vectors"] == 0
+    assert state["enabled"] is True and state["connected"] is False and state["pieces"] == 2 and state["tail_pieces"] == 2 and state["vectors"] == 0
 
 
 # -- switches --------------------------------------------------------------------------------------

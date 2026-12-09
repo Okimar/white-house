@@ -39,7 +39,7 @@ def threads_answer(new=(), changes=()) -> str:
 
 
 def thread_requests(fake_llm) -> list[dict]:
-    return [r for r in fake_llm.requests if "gave their word about" in r["messages"][0]["content"]]
+    return [r for r in fake_llm.requests if "commitments or turning-point" in r["messages"][0]["content"]]
 
 
 def rows(ctx, chat_id) -> list[dict]:
@@ -122,8 +122,8 @@ async def test_the_job_extracts_every_kind_with_exact_quotes_and_no_quests_by_de
     sent = thread_requests(fake_llm)
     assert len(sent) == 1
     system, user = sent[0]["messages"][0]["content"], sent[0]["messages"][-1]["content"]
-    assert "EXACT words" in system and "promise:" in system and "vow:" in system and "secret:" in system
-    assert "quest:" not in system  # quests have their own toggle, off
+    assert "EXACT words" in system and "Skip trivial quests" in system
+    assert "Include tasks/quests" not in system
     assert "C1: Ann" in user and "C2: User" in user and f"№3 User: {PROMISE}" in user
     assert "№13" not in user  # only the closed chapter
     made = {r["kind"]: r for r in rows(ctx, chat_id)}
@@ -146,7 +146,7 @@ async def test_the_job_extracts_every_kind_with_exact_quotes_and_no_quests_by_de
 
 async def test_quests_only_with_their_toggle(client, ctx, fake_llm):
     _, chat_id, _ = await thread_chat(client, ctx, fake_llm, settings={"quests": True})
-    assert "quest:" in thread_requests(fake_llm)[0]["messages"][0]["content"]
+    assert "Include tasks/quests" in thread_requests(fake_llm)[0]["messages"][0]["content"]
     assert "quest" in {r["kind"] for r in rows(ctx, chat_id)}
 
 
@@ -154,7 +154,7 @@ async def test_a_later_chapter_changes_statuses_per_branch_and_never_a_locked_re
     setup, chat_id, ids = await thread_chat(client, ctx, fake_llm)
     ann = setup["ann"]["id"]
     vow = next(r for r in rows(ctx, chat_id) if r["kind"] == "vow")
-    await view(client, chat_id, "thread_lock", thread_id=vow["id"], locked=True)
+    await view(client, chat_id, "thread_status_lock", thread_id=vow["id"], locked=True)
     for i in range(20, 32):
         text = {22: "Вот твой караван, я нашёл его.", 24: "*** Глава"}.get(i, f"дальше {i}")
         extra = {} if i % 2 == 0 else {"character_id": ann, "name": "Ann"}
@@ -264,8 +264,12 @@ async def test_hand_edit_status_delete_restore_add_and_undo(client, ctx, fake_ll
     added = await view(client, chat_id, "thread_add", kind="claim", who=ann, quote="Я дочь мельника.", number=4)
     made = item(added, "Я дочь мельника.")
     assert made["by"] == "hand" and made["locked"] is True and made["message_no"] == 4 and made["message_id"] == ids[3]
+    # Free-form kind is accepted in v2; empty kind still returns 409
+    free = await view(client, chat_id, "thread_add", kind="клятва крови", who=ann, quote="Кровью скрепляю слово.")
+    assert item(free, "Кровью скрепляю слово.")["kind_label"] == "клятва крови"
+    await view(client, chat_id, "undo")
     bad = await client.post("/api/plugins/memory/actions/thread_add",
-                            json={"chat_id": chat_id, "kind": "spell", "who": ann, "quote": "абв"})
+                            json={"chat_id": chat_id, "kind": "", "who": ann, "quote": "абв"})
     assert bad.status_code == 409
     await view(client, chat_id, "undo")
     assert all(i["quote"] != "Я дочь мельника." for g in (await view(client, chat_id, "threads"))["groups"]
@@ -307,8 +311,9 @@ async def test_a_reply_cancels_the_threads_request_and_it_is_made_again(client, 
 async def test_regression_a_hand_written_plot_stays_while_the_newest_reply_is_regenerated(client, ctx, fake_llm):
     """The plot written by hand in a chat with no plot was anchored at the newest message; a regenerate leaves that
     message out of its own history, so the plot was off the branch exactly during that reply."""
-    _, chat_id, _ = await chapter_chat(client, ctx, fake_llm, 20, {}, window=200, pad="unique",
-                                       settings={"tail_percent": 20, "tail_min": 4, "memory_tokens": 600})
+    _, chat_id, _ = await chapter_chat(client, ctx, fake_llm, 20, {}, window=140, pad="unique",
+                                       settings={"tail_percent": 20, "tail_min": 4, "memory_tokens": 600,
+                                                 "recall": False})
     plot = "Анна ищет пропавший караван на севере и не верит хозяину таверны."
     await view(client, chat_id, "plot_edit", text=plot)
     path = ctx.chats.active_path(chat_id)

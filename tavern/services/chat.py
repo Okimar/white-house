@@ -758,8 +758,15 @@ def _writer(
             for member in members:
                 member.blocks = chosen.get(member.character_id, [])
             fired_notes = note_service.for_reply(ctx, chat_id, [m.character_id for m in members], history)
+            lore_window = max_context
+            if prompt_budget > 0 and max_context > 0:
+                lore_pct = int(lorebooks.lore_settings(ctx).get("budget_percent") or 0)
+                if lore_pct > 0 and (max_context * lore_pct // 100) > int(prompt_budget * 0.6):
+                    # Keep lorebooks from swallowing the whole prompt_budget (e.g. huge max_tokens or high token_ratio)
+                    # while keeping SillyTavern's normal window% when it leaves at least 40% of the prompt for history.
+                    lore_window = max(1, int(prompt_budget * 60 // lore_pct))
             lore = await lorebooks.select_for_chat(
-                ctx, chat, members, history, max_context=max_context,
+                ctx, chat, members, history, max_context=lore_window,
                 seed_text="\n".join(f.block["content"] for found in chosen.values() for f in found),
                 meaning=meaning, kind=kind,
                 notes_text="\n".join(n.text for n in fired_notes))

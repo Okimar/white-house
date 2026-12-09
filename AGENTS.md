@@ -193,40 +193,20 @@ tavern/                 Python package (backend)
   web/components/Select.js  own drop-down instead of the native <select> (themed, filter, keys); never add a native <select>
   web/core/popup.js     where Select / Suggest lists open (visible part with the keyboard, side kept) and touch held in the list
   web/core/layout.js, choice.js  menu layout (top / side, folded) and the «choice» setting control
-  builtin_plugins/memory  «🧠 Память++» (ADR 0019, M1): pieces.py (cut messages, keywords, each speaker's latest left out),
-                        store.py (own tables p_memory_*, vector cache), search.py (keywords + vectors, bounded cost), inject.py
-                        (live tail, found pieces as `Extra`s, `meaning.wanted`), work.py (the chat's job: pieces, vectors), server.py,
-                        web.js (🧠 button opens the «Память» window: «Главы» tab, dividers, «Новая глава отсюда», progress chip),
-                        style.css, migrations/0001_memory.sql + 0002_chapters.sql; off by default, per chat.
-                        M2: borders.py (the no-model cutter + the optional model judge), chapters.py (branch membership,
-                        staleness by hash, deleted-message repair, hand edits with undo).
-                        M3: summaries.py (which chapter next, backoff, the plot: append / rebuild), prompts.py (summary and
-                        plot requests, language / length checks), actions.py (summary / plot edit with a lock, versions,
-                        members' «Помнит всё» / «Не наслаивать»), migrations/0003_summaries.sql (texts, hits, members);
-                        inject.py offers plot + chapters (summary or pieces, `Extra.group` alternatives, `order` = story)
-                        ranked, sticky hits via `prompt.built`, the group filter.
-                        M4: layers.py («Развитие» per character / persona per branch, made after a chapter's summary in
-                        one request with self-compression, sent right after the card as `after_card`; «Сейчас:» lines on
-                        chosen lorebook bubbles via `lore_rewritten`, «Записать в лорбук насовсем» after a copy; hand edit
-                        = lock, versions, transfer to another chat), migrations/0004_layers.sql; the «Развитие» tab;
-                        memory budget = `memory_percent` (15 %) of the window, never below `memory_tokens`.
-                        M5: threads.py («Слово и нити»: one request per closed chapter in story order, new records with
-                        exact quotes only, status changes per branch as anchored rows; in the prompt the speaker's vows
-                        after their card always, other records they may know when relevant by the reply's one meaning
-                        request + keywords; secrets only to those who know; hand edit = lock, status, delete / restore,
-                        add, undo), migrations/0005_threads.sql; the «Слово и нити» tab; `t.showMessage` (web/core/plugins.js).
-                        M7: transfer.py (memory in the chat file: on_export / on_import, ids remapped, no vectors), catalog.py
-                        (what the assistant is told about each action: describe / reads / confirm), bulk.py («Разобрать весь
-                        чат»: price, start with a yes, progress), skills/memory.md (plugin skill). M8: docs.py (documents: cut by
-                        headings or the chat cutter, pieces, vectors, summaries by a job `doc:<id>`, search from attached chats,
-                        own budget `docs_percent`), migration 0007_documents.sql, the «Документы» tab.
-                        M6: faces.py («Лица»: app-wide mini-cards of side characters, flat ≤ 200 tokens; one request per
-                        closed chapter, run before the development and threads steps; a new face only when it recurs and is
-                        not a main character; sent when named or found by the reply's one meaning request, a ★ favourite in
-                        other chats only when named; development / threads of a face reuse M4 / M5 with target 'face:<id>';
-                        hand edit = lock, versions, delete / restore, merge, make real via `t.openCharacter`),
-                        migrations/0006_faces.sql; the «Лица» tab. One «Модель для памяти» for every task (setting type
-                        `model` with `connection_key`: plugins/manifest.py, Plugins.js `ModelField`)
+  builtin_plugins/memory  «🧠 Память++» v2 (ADR 0019): long-chat memory in 4 tabs (Главы, Развитие, Слово и нити, Лица;
+                        Documents removed). migrations/0001..0008.sql; pieces.py (cut messages, keywords, each speaker's latest
+                        left out), store.py (p_memory_* tables, per-chat settings, last_inject diagnostics, all_memory_chats),
+                        search.py (keywords + vectors, bounded cost), recall.py (always-on [Оглавление истории] via chapter `gist`
+                        + optional fast Active Recall for chapter summaries or verbatim message ranges), inject.py (index, active recall,
+                        tail, ranked chapter/piece offers, `last_inject` telemetry), borders.py (rule cutter + model judge incl. group RP),
+                        chapters.py (branch membership, `gist` edit, hash staleness, undo), summaries.py (adaptive input budget,
+                        sequential chunked map-reduce for oversized chapters, shrink-on-400, MAX_TRIES=5), layers.py (development per
+                        active + mentioned member / persona / face, «Сейчас:» lines, `runs_failed` + `layers_refresh`), threads.py
+                        (free-form `kind`, separate `pinned` and `lock_status`, closed `kept`/`dropped` leave prompt, `threads_check`),
+                        faces.py (side-character mini-cards without lorebook-title false exclusion, `runs_failed` + `faces_refresh`),
+                        work.py (background job orchestration, per-chat provider+model resolution, non-blocking embed errors),
+                        bulk.py, transfer.py, catalog.py, server.py, web.js (reusable `<MemoryBoard>`, per-chat `<MemoryModelChip>`,
+                        diagnostics card, one-tap thread status buttons, Settings `t.settingsPanel` summary browser), style.css.
   builtin_plugins/spelling  spelling: mistakes underlined in the chat message box (view() `marks`, drawn by Composer.js on a
                         layer over the textarea, web/core/textMarks.js; a tap opens corrections / «Пропустить» / «В словарь»);
                         engines LanguageTool, Yandex, or a model (connection + model settings, plugin model access, only new

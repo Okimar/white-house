@@ -49,10 +49,10 @@ def test_the_request_numbers_the_scene_under_the_personas_name_and_quests_need_t
     people = [{"code": "C1", "name": "Ann"}, {"code": "C2", "name": "Игорь"}]
     opened = [{"code": "T1", "kind": "promise", "who": "Игорь", "to": "Ann", "quote": "Я обещаю.", "status": "active"}]
     system, user = (m.content for m in prompts.thread_messages(lines, people, opened, quests=False))
-    assert "quest:" not in system and "EXACT words" in system
+    assert "Skip trivial quests" in system and "EXACT words" in system
     assert "T1: promise of Игорь to Ann (active): «Я обещаю.»" in user and "C2: Игорь" in user
     system, _ = (m.content for m in prompts.thread_messages(lines, people, [], quests=True))
-    assert "quest:" in system
+    assert "Include tasks/quests" in system
 
 
 def test_a_few_records_weigh_their_words_against_the_chats_pieces():

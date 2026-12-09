@@ -15,6 +15,7 @@ import { Icon, IconButton } from "./Icon.js";
 import { ask } from "./Dialogs.js";
 import { Pending, EmptyNote, useLoad } from "./State.js";
 import { hasPluginHint } from "../core/pluginHints.js";
+import { usePluginUi } from "../core/plugins.js";
 
 const USES = {
   commands: "добавляет команды в чат (/…)",
@@ -94,8 +95,10 @@ function ModelField({ field, value, plugin, onSave }) {
     setProblem("");
     if (!connId) return;
     if (!modelLists.has(connId)) {
-      modelLists.set(connId, api.get(`/connections/${connId}/models`).then((d) => (d.models || [])
-        .map((m) => (typeof m === "string" ? m : m.id || m.name)).filter(Boolean)));
+      const parse = (d) => (d.models || []).map((m) => (typeof m === "string" ? m : m.id || m.name)).filter(Boolean);
+      modelLists.set(connId, api.get(`/connections/${connId}/models`).then(parse)
+        .catch(() => [])
+        .then((items) => (items.length > 0 ? items : api.get(`/connections/${connId}/model-info`).then(parse))));
     }
     modelLists.get(connId).then(setModels).catch((e) => { modelLists.delete(connId); setProblem(e.message); });
   }, [connId]);
@@ -269,7 +272,13 @@ function Spent({ plugin, settings }) {
     `(запросов ${plugin.spent.month.requests})`}</p>`;
 }
 
+function SettingsPanelBody({ panel }) {
+  return panel.render(panel.ui);
+}
+
 function PluginCard({ plugin, spending, settings, onSettingsChanged, onChanged, onError }) {
+  const pluginUi = usePluginUi();
+  const panels = plugin.active ? (pluginUi.settingsPanels || []).filter((sp) => sp.owner === plugin.id) : [];
   const [open, setOpenRaw] = useState(() => getChoice("plugin") === plugin.id); // the last card opened stays open
   const setOpen = (on) => { setOpenRaw(on); if (on) setChoice("plugin", plugin.id); else if (getChoice("plugin") === plugin.id) setChoice("plugin", null); };
   const [approving, setApproving] = useState(false);
@@ -351,6 +360,10 @@ function PluginCard({ plugin, spending, settings, onSettingsChanged, onChanged, 
         <div class="plugin-settings">${visibleSettings(plugin.settings, plugin.access.models).map((f) => html`<div key=${f.key}>
           <${SettingField} field=${f} value=${plugin.values[f.key]} plugin=${plugin} onSave=${(v) => saveSetting(f.key, v)} />
           <${Help} text=${f.help} /></div>`)}</div>`}
+      ${panels.map((sp) => html`<div class="plugin-settings-panel" key=${sp.key}>
+        ${sp.title && html`<h3>${sp.title}</h3>`}
+        <${SettingsPanelBody} panel=${sp} />
+      </div>`)}
       <div class="row">
         ${github && html`<button disabled=${busy} onClick=${checkUpdate}>Проверить обновления</button>`}
         ${update && (update.update

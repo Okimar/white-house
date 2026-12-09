@@ -1,21 +1,12 @@
-"""Summaries of chapters and «Сюжет до сих пор»: what the job does next, one model request each (ADR 0019 4.2, steps 4-5).
+"""Summaries of chapters and «Сюжет до сих пор»: budget-safe, chunked for long scenes, bounded retries.
 
 Todo-driven like the rest of the job: every pass asks "which chapter needs a summary?" and "is the plot up to date?",
 so a cancelled step (a reply started), a crash or a restart loses nothing. A result is kept only after its request
 returned.
 
-Which chapter is next (`next_chapter`), in story order (the previous summary is the context of the next):
-  * a chapter the user asked for by the button (`forced`), even when summaries are off and even when stale;
-  * with «Пересказы глав» on: `raw` chapters, `failed` ones whose retry time has come (backoff 2 min, 4, 8 ... up to
-    6 h), and `stale` ones only with «Пересказывать устаревшие сами» on;
-  * never a chapter whose current summary is LOCKED (a hand edit), and never a deleted chapter.
-A failed request marks the chapter (`error`, `tries`) and the job goes on with the next one; it is tried again after
-the backoff (`retry_in` tells the plugin when to wake the job).
-
-The plot: the newest summarized chapters in story order give a list of summary ids; the branch's plot (newest one
-anchored on the branch) remembers the ids it was built from. Same list: up to date. The list grew at the end: the old
-plot plus the new summaries (incremental). Anything else (a middle summary was redone, a chapter was deleted): built
-again from the summaries alone, in batches. A locked plot is never replaced.
+Long chapters or proxies with smaller turn budgets automatically use sequential map-reduce chunking (each chunk
+within budget -> merged into {title, gist, summary}), and any 400 prompt-too-long / token-budget error halves the
+input budget and retries cleanly instead of looping forever (`MAX_TRIES = 5`).
 """
 
 from __future__ import annotations
@@ -25,7 +16,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
-from tavern.core.llm import StructuredOutputError
+from tavern.core.llm import StructuredOutputError, is_context_overflow
 from tavern.core.prompt import estimate_tokens
 from tavern.errors import AppError
 from tavern.providers.base import ProviderError
@@ -34,6 +25,7 @@ from . import chapters, prompts, store
 
 BACKOFF_BASE = 120.0  # seconds before the second try; doubles each time
 BACKOFF_CAP = 6 * 3600.0
+MAX_TRIES = 5  # auto-retries stop here until the user clicks «Пересказать заново»
 PLOT_BATCH_TOKENS = 6000  # summaries folded into the plot in one request, at most (from scratch)
 
 
@@ -82,6 +74,8 @@ def next_chapter(rows: list[chapters.Placed], summaries: dict[str, dict[str, Any
         if row["state"] == "raw":
             return p, wait
         if row["state"] == "failed":
+            if int(row.get("tries") or 0) >= MAX_TRIES:
+                continue
             left = retry_in(row, now)
             if left <= 0:
                 return p, wait
@@ -105,9 +99,7 @@ def previous_summary(rows: list[chapters.Placed], summaries: dict[str, dict[str,
 
 async def ask(llm: Any, build: Callable[[str], tuple[list[Any], str]], schema: dict[str, Any], key: str,
               target: int) -> dict[str, Any]:
-    """One request, one more with a note when the text is refused (`prompts.problem`). `build(note)` gives the
-    request and the text it retells. Returns the JSON object. ProviderError and friends pass through; two
-    refusals raise Refused."""
+    """One request, one more with a note when the text is refused (`prompts.problem`)."""
     note = ""
     for _ in range(2):
         messages, source = build(note)
@@ -118,13 +110,84 @@ async def ask(llm: Any, build: Callable[[str], tuple[list[Any], str]], schema: d
     raise Refused(f"Модель дважды ответила неподходяще: {note}")
 
 
+async def ask_with_shrink(llm: Any, build: Callable[[str, int], tuple[list[Any], str]], schema: dict[str, Any],
+                          key: str, target: int, budget: int) -> dict[str, Any]:
+    """Run `ask(...)` and halve `budget` up to 3 times if the provider rejects the prompt as too long."""
+    current = max(prompts.MIN_INPUT_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
+    for attempt in range(4):
+        try:
+            return await ask(llm, lambda note, b=current: build(note, b), schema, key, target)
+        except ProviderError as exc:
+            if not is_context_overflow(exc) or attempt == 3 or current <= prompts.MIN_INPUT_TOKENS:
+                raise
+            current = max(prompts.MIN_INPUT_TOKENS, current // 2)
+    raise AssertionError("unreachable")
+
+
+def _split_chunks(messages: list[dict[str, Any]], chunk_budget: int) -> list[list[dict[str, Any]]]:
+    """Split `messages` into sequential chunks, each roughly within `chunk_budget` tokens."""
+    chunks: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    used = 0
+    for m in messages:
+        cost = estimate_tokens(m.get("content") or "") + 16
+        if cur and used + cost > chunk_budget:
+            chunks.append(cur)
+            cur, used = [], 0
+        cur.append(m)
+        used += cost
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, previous: str, target: int,
-                    ) -> dict[str, str]:
-    """One chapter's summary: {"title", "summary"}. Raises Refused / ProviderError / StructuredOutputError."""
+                    *, budget: int = prompts.MAX_INPUT_TOKENS) -> dict[str, str]:
+    """One chapter's summary: {"title", "gist", "summary"}. Uses chunked map-reduce for long chapters or 400 overflows."""
     messages = chapter_messages(path, p)
-    value = await ask(llm, lambda note: prompts.summary_messages(messages, previous, target, note),
-                      prompts.SUMMARY_SCHEMA, "summary", target)
-    return {"title": str(value.get("title") or "").strip(), "summary": str(value["summary"]).strip()}
+    effective = max(prompts.MIN_INPUT_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
+    total_tokens = sum(estimate_tokens(m.get("content") or "") + 12 for m in messages)
+
+    async def single_pass(pass_budget: int) -> dict[str, str]:
+        value = await ask_with_shrink(
+            llm,
+            lambda note, b: prompts.summary_messages(messages, previous, target, note, max_tokens=b),
+            prompts.SUMMARY_SCHEMA, "summary", target, pass_budget,
+        )
+        text = str(value["summary"]).strip()
+        gist = str(value.get("gist") or "").strip() or prompts.default_gist(text)
+        return {"title": str(value.get("title") or "").strip(), "gist": gist[:240], "summary": text}
+
+    if total_tokens <= int(effective * 0.72) or len(messages) <= 2:
+        try:
+            return await single_pass(effective)
+        except ProviderError as exc:
+            if not is_context_overflow(exc) or len(messages) <= 1:
+                raise
+            # Even halved budget overflowed on a dense chapter: fall through to sequential chunking
+            effective = max(prompts.MIN_INPUT_TOKENS, effective // 2)
+
+    chunks = _split_chunks(messages, max(600, int(effective * 0.55)))
+    if len(chunks) <= 1:
+        return await single_pass(effective)
+
+    notes: list[str] = []
+    for idx, chunk in enumerate(chunks, 1):
+        val = await ask_with_shrink(
+            llm,
+            lambda note, b, c=chunk, i=idx, n=len(chunks): prompts.chunk_summary_messages(c, i, n, max_tokens=b, note=note),
+            prompts.CHUNK_SCHEMA, "notes", 400, effective,
+        )
+        notes.append(str(val["notes"]).strip())
+
+    merged = await ask_with_shrink(
+        llm,
+        lambda note, b: prompts.merge_chunk_summaries_messages(notes, previous, target, note, max_tokens=b),
+        prompts.SUMMARY_SCHEMA, "summary", target, effective,
+    )
+    text = str(merged["summary"]).strip()
+    gist = str(merged.get("gist") or "").strip() or prompts.default_gist(text)
+    return {"title": str(merged.get("title") or "").strip(), "gist": gist[:240], "summary": text}
 
 
 FAILURES = (AppError, ProviderError, StructuredOutputError)
@@ -169,14 +232,14 @@ def heading(rows: list[chapters.Placed], p: chapters.Placed) -> str:
     return f"Chapter {number}" + (f": {title}" if title else "")
 
 
-def batches(items: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
-    """(heading, text) pairs in groups of about PLOT_BATCH_TOKENS (one request each when folded from scratch)."""
+def batches(items: list[tuple[str, str]], limit: int = PLOT_BATCH_TOKENS) -> list[list[tuple[str, str]]]:
+    """(heading, text) pairs in groups of about `limit` tokens (one request each when folded from scratch)."""
     out: list[list[tuple[str, str]]] = []
     current: list[tuple[str, str]] = []
     used = 0
     for head, text in items:
         cost = estimate_tokens(text)
-        if current and used + cost > PLOT_BATCH_TOKENS:
+        if current and used + cost > limit:
             out.append(current)
             current, used = [], 0
         current.append((head, text))
@@ -186,11 +249,16 @@ def batches(items: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
     return out
 
 
-async def build_plot(llm: Any, old: str, items: list[tuple[str, str]]) -> str:
+async def build_plot(llm: Any, old: str, items: list[tuple[str, str]],
+                     *, budget: int = prompts.MAX_INPUT_TOKENS) -> str:
     """The plot from `old` (may be '') and the summaries `items` (heading, text). Folds in batches when many."""
     plot = old
-    for group in batches(items):
-        value = await ask(llm, lambda note, base=plot, part=group: prompts.plot_messages(base, part, note),
-                          prompts.PLOT_SCHEMA, "plot", prompts.PLOT_MAX_TOKENS)
+    batch_limit = min(PLOT_BATCH_TOKENS, max(800, int((budget or prompts.MAX_INPUT_TOKENS) * 0.55)))
+    for group in batches(items, limit=batch_limit):
+        value = await ask_with_shrink(
+            llm,
+            lambda note, b, base=plot, part=group: prompts.plot_messages(base, part, note, max_tokens=b),
+            prompts.PLOT_SCHEMA, "plot", prompts.PLOT_MAX_TOKENS, budget,
+        )
         plot = str(value["plot"]).strip()
     return plot

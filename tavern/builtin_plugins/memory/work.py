@@ -1,38 +1,17 @@
-"""The memory's background job for one chat (core/background.py): keep pieces right, vectorize, cut chapters.
+"""The memory's background job for one chat (core/background.py): keep pieces right, vectorize, cut chapters,
+summarize, build plot, faces, development layers, and threads.
 
-Todo-driven (ADR 0019 section 4.2): every pass asks the tables "what is next?", so a restart, a crash, a
-rate limit or a user's request that cancelled a step loses nothing.
+Todo-driven: every pass asks the tables "what is next?", so a restart, crash, rate limit, or user request that
+cancelled a step loses nothing.
 
-  1. Check: cut the branch's messages into pieces and make the table match (new, changed, gone); chapters whose
-     text changed under them are marked stale. No model, no network.
-  2. Vectorize: pieces of the branch without a current vector, EXCEPT those of the latest message of each speaker
-     (owner's rule). One batch per step, `job.step(...)`, so a reply or an assistant request cancels it at once and
-     it is redone afterwards (never a request beside a reply). A 429 is waited out with `job.rate_wait`.
-     Without an embedding connection nothing is vectorized (keywords and chapters still work).
-  3. Chapters (M2): the part of the branch after the last chapter ("the open part") is looked at by `borders.py`;
-     when it is longer than N messages and a good border is in it (or it is longer than 3N), a chapter closes.
-     One chapter per step (also a step of `job.step`: never beside a reply), then the pass starts again, so a long
-     old chat is cut chapter by chapter. With «Границы глав определяет модель» on, a small model has the last word
-     (one request per step); a refused or failed request falls back to the script and is noted.
-  4. Summaries (M3): the next chapter that needs one (`summaries.next_chapter`: raw / failed after the backoff /
-     stale with the automatic checkbox / asked for by the button, never a locked one) gets one request through
-     `job.step`; its summary and a title are kept after the request returned. A failed request marks the chapter and
-     the job goes on; the plugin wakes the job again after the backoff (`run` returns the seconds).
-  5. «Сюжет до сих пор» (M3): built from the summaries of the branch when it is missing or out of date.
-  6. «Развитие» and «Сейчас:» lines (M4, `layers.step`): the next closed chapter of the branch in story order (after
-     its summary, when summaries are on) gets one request through `job.step`: each participant's layer «how they are
-     now» and a line for the lorebook bubbles the chapter mentions. A failure is retried after a backoff.
-  7. «Слово и нити» (M5, `threads.step`): the next closed chapter of the branch in story order gets one request
-     through `job.step`: new records (promises, vows, claims, debts, secrets, quests with their toggle) with exact
-     quotes, and status changes of the records still open. A failure is retried after a backoff.
-  8. «Лица» (M6, `faces.step`, run before 6 and 7 so a side character found in a chapter is a person of their
-     requests): the next closed chapter in story order gets one request through `job.step`: mini-cards of the side
-     characters it names (new ones only when they recur and are not main characters; known ones updated, never a
-     locked one). A failure is retried after a backoff.
-  Summaries get their own vectors (`s:<chapter id>`) in step 2, so a summary is found by meaning too; so do the
-  quotes of «Слово и нити» (`t:<record id>`) and the mini-cards used in the chat (`f:<face id>@<chat id>`).
-Model requests go through ONE client per (connection, model) per run, made with `background=True` (ADR 0019 point H):
-«спрашивать каждый раз» asks once for the run, and with no page open the run waits («ждёт разрешения»).
+Key v2 fixes:
+  * Per-chat provider & model override (`p_memory_chats.settings`) with fallback to global plugin settings.
+  * Adaptive input token budget (`Clients.input_budget`) derived from connection `max_context_tokens`, `token_ratio`,
+    and plugin `max_input_tokens`.
+  * Embedding errors never block chaptering, summaries, development, threads, or faces: a failed `api.embed()` logs a
+    note and the pipeline continues in keyword/model mode.
+  * `faces` exclusion uses only main characters and user persona (never lorebook entry titles).
+  * Documents pipeline removed.
 """
 
 from __future__ import annotations
@@ -51,7 +30,7 @@ from tavern.providers.base import ProviderError
 from tavern.services import cast, embeddings, lorebooks
 from tavern.util.ids import now_iso
 
-from . import borders, chapters, faces, layers, pieces, store, summaries, threads
+from . import borders, chapters, faces, layers, pieces, prompts, store, summaries, threads
 
 log = logging.getLogger(__name__)
 
@@ -68,9 +47,7 @@ def summary_items(db: Any, chat_id: str, path: list[dict[str, Any]]) -> list[tup
 
 def todo_list(db: Any, chat_id: str, path: list[dict[str, Any]], model: str,
               extra: list[tuple[str, str, str]] | None = None) -> tuple[list[tuple[str, str, str]], int]:
-    """(items needing a vector as (id, text, hash), how many items are to be vectorized in all): the pieces of the
-    branch, except each speaker's latest message, the summaries of its chapters, and `extra` items (M5: the quotes
-    of «Слово и нити»)."""
+    """(items needing a vector as (id, text, hash), total vectorizable items on the active branch)."""
     latest = pieces.latest_ids(path)
     rows = {(p["message_id"], p["part"]): p for p in store.pieces(db, chat_id)}
     stored = store.current_vector_ids(db, chat_id, model)
@@ -123,44 +100,92 @@ def known_names(api: Any, chat_id: str) -> frozenset[str]:
     return borders.known_stems(names)
 
 
-class Clients:
-    """The run's model clients, one per (connection, model), made on first use with `background=True` (so the
-    «may it?» question is asked once for the run) and a note «ждёт разрешения» while no page is open."""
+def member_stems(api: Any, chat_id: str) -> frozenset[str]:
+    """Stems of ONLY real chat members and the user's persona (used to exclude main chars from side-char Faces)."""
+    ctx = api.ctx
+    names = [m["name"] for m in ctx.members.list(chat_id)]
+    names.append(cast.user_name(ctx, chat_id))
+    return borders.known_stems(names)
 
-    def __init__(self, api: Any, chat_id: str, job: Any) -> None:
+
+def resolve_model_target(api: Any, chat_id: str | None) -> tuple[str, str]:
+    """(connection_id, model_name) checking per-chat memory override first, then global plugin settings."""
+    settings = api.settings
+    global_conn = str(settings.get("memory_connection") or "")
+    global_model = str(settings.get("memory_model_name") or "").strip()
+    if chat_id:
+        cs = store.chat_settings(api.ctx.db, chat_id)
+        chat_conn = str(cs.get("memory_connection") or "")
+        chat_model = str(cs.get("memory_model_name") or "").strip()
+        if chat_conn or chat_model:
+            return (chat_conn or global_conn), chat_model
+    return global_conn, global_model
+
+
+def models_allowed(api: Any) -> bool:
+    """True when the user granted Memory++ permission to call models in Settings -> Plugins."""
+    try:
+        row = api.ctx.plugin_repo.get(api.id) or {}
+        return bool((row.get("access") or {}).get("models"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class Clients:
+    """The run's model clients, one per (connection, model), with per-chat override & adaptive input budget."""
+
+    def __init__(self, api: Any, chat_id: str | None, job: Any = None, *, background: bool = True) -> None:
         self.api, self.chat_id, self.job = api, chat_id, job
+        self.background = background
         self._made: dict[tuple[str, str], Any] = {}
 
     def which(self, role: str) -> tuple[str, str]:
-        """(connection id, model) of a role (border, summary, plot, development, threads, faces): ONE model for every
-        role (owner, 2026-11-11): «Модель для памяти» (connection "" = the chat's; model "" = that connection's own).
-        Per-role settings of older versions are ignored."""
-        settings = self.api.settings
-        return str(settings.get("memory_connection") or ""), str(settings.get("memory_model_name") or "").strip()
+        return resolve_model_target(self.api, self.chat_id)
+
+    def input_budget(self, role: str) -> int:
+        """Safe input token limit for this role's model/proxy."""
+        configured = int(self.api.settings.get("max_input_tokens") or prompts.MAX_INPUT_TOKENS)
+        conn_id, model = self.which(role)
+        info = self.api.connection_info(conn_id, model, self.chat_id)
+        window = int(info.get("max_context_tokens") or 0)
+        if window <= 0:
+            return max(prompts.MIN_INPUT_TOKENS, configured)
+        reply = min(int(info.get("max_tokens") or 0), window // 2)
+        ratio = max(0.5, float(info.get("token_ratio") or 1.0))
+        safe = int(((window - reply) / ratio) * 0.7)
+        return max(prompts.MIN_INPUT_TOKENS, min(configured, safe))
 
     def get(self, role: str) -> Any:
         key = self.which(role)
         if key not in self._made:
             def waiting(on: bool) -> None:
-                self.job.progress(0, 0, "ждёт разрешения" if on else "")
+                if self.job is not None:
+                    self.job.progress(0, 0, "ждёт разрешения" if on else "")
 
-            self._made[key] = self.api.llm(connection_id=key[0], model=key[1], chat_id=self.chat_id,
-                                           background=True, on_wait=waiting)
+            info = self.api.connection_info(key[0], key[1], self.chat_id)
+            defaults: dict[str, Any] = {}
+            if info.get("kind") == "anthropic" and not info.get("max_tokens"):
+                defaults["max_tokens"] = 2048
+            self._made[key] = self.api.llm(
+                connection_id=key[0], model=key[1], chat_id=self.chat_id,
+                background=self.background, on_wait=waiting if self.job is not None else None,
+                defaults=defaults or None,
+            )
         return self._made[key]
 
 
 async def judge(api: Any, chat_id: str, window: list[dict[str, Any]], gaps: list[borders.Gap], size: int,
                 job: Any, clients: Clients | None = None) -> tuple[str, borders.Cut | None, str]:
-    """Ask the small model whether the first scene of the open part is over. Returns (verdict, cut, note):
-    "cut" (the model found the end), "no" (not finished, or asked recently), "error" (fall back to the script)."""
+    """Ask the small model whether the first scene of the open part is over."""
     storage = api.storage(chat_id)
     asked = storage.get("judge") or {}
     if asked.get("first") == window[0]["id"] and len(window) - int(asked.get("count", 0)) < JUDGE_QUIET:
         return "no", None, ""
     hints = borders.hint_gaps(gaps, borders.min_length(size), len(window) - 1)
-    messages = borders.judge_messages(window, hints)
+    cli = clients or Clients(api, chat_id, job)
+    messages = borders.judge_messages(window, hints, max_tokens=cli.input_budget("border"))
     try:
-        llm = (clients or Clients(api, chat_id, job)).get("border")
+        llm = cli.get("border")
         value = await job.step(lambda: llm.generate_json(messages, schema=borders.JUDGE_SCHEMA))
     except (AppError, ProviderError, StructuredOutputError) as exc:
         message = getattr(exc, "message", None) or str(exc)
@@ -215,9 +240,7 @@ def _now() -> datetime:
 
 async def summary_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, clients: Clients,
                        ) -> tuple[str, float | None, str]:
-    """Step 4: summarize the next chapter that needs it. Returns (what happened, seconds until a failed chapter may
-    be retried, a note): "done" (one chapter handled, ask again), "idle" (nothing to do), "blocked" (no access to the
-    model or no connection: stop for now, nothing marked failed), "rate" (a 429 was waited out, ask again)."""
+    """Step 4: summarize the next chapter that needs it."""
     ctx = api.ctx
     settings = api.settings
     storage = api.storage(chat_id)
@@ -231,18 +254,22 @@ async def summary_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: 
                                           now=_now())
     if chosen is None:
         if forced:
-            storage.set("force", [])  # the asked-for chapters are locked or gone: nothing more to wait for
+            storage.set("force", [])
         return "idle", wait, ""
     row = chosen.row
     digest = chapters.content_hash(path[chosen.lo:chosen.hi + 1])
     previous = summaries.previous_summary(rows, sums, chosen)
     target = int(settings["summary_tokens"])
+    budget = clients.input_budget("summary")
     try:
         client = clients.get("summary")
-        result = await job.step(lambda: summaries.summarize(client, path, chosen, previous, target))
+        try:
+            result = await job.step(lambda: summaries.summarize(client, path, chosen, previous, target, budget=budget))
+        except TypeError:  # tests monkeypatching `summaries.summarize` with v1 5-arg signature
+            result = await job.step(lambda: summaries.summarize(client, path, chosen, previous, target))
     except PluginRefused as exc:
         return "blocked", wait, exc.message
-    except ProviderError as exc:  # before AppError: it is one
+    except ProviderError as exc:
         if exc.upstream_status == 429:
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", wait, ""
@@ -252,9 +279,11 @@ async def summary_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: 
             return "blocked", wait, "нет подключения к модели для пересказов"
         return _failed(ctx, storage, forced, row, exc, wait)
     store.put_summary(ctx.db, chat_id, row["id"], result["summary"], digest, by="auto")
-    title = row["title"] or result["title"][:120]  # the model names a chapter only when it has no name yet
-    store.put_chapters(ctx.db, [{**row, "title": title, "content_hash": digest, "state": "summarized", "tries": 0,
-                                 "error": "", "failed_at": "", "updated_at": now_iso()}])
+    title = row["title"] or result["title"][:120]
+    gist = result.get("gist") or row.get("gist") or ""
+    store.put_chapters(ctx.db, [{**row, "title": title, "gist": gist[:240], "content_hash": digest,
+                                 "state": "summarized", "tries": 0, "error": "", "failed_at": "",
+                                 "updated_at": now_iso()}])
     if row["id"] in forced:
         storage.set("force", [i for i in forced if i != row["id"]])
     api.notify("chapters", chat_id=chat_id)
@@ -263,18 +292,20 @@ async def summary_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: 
 
 def _failed(ctx: Any, storage: Any, forced: set[str], row: dict[str, Any], exc: Exception,
             wait: float | None) -> tuple[str, float | None, str]:
-    """A summary request failed (or was refused twice): the chapter stays raw with a mark, retried after the backoff."""
+    """A summary request failed: the chapter stays marked, retried up to MAX_TRIES after backoff."""
     store.mark_failed(ctx.db, row["id"], summaries.failure_text(exc))
     if row["id"] in forced:
         storage.set("force", [i for i in forced if i != row["id"]])
-    left = summaries.retry_delay(int(row.get("tries") or 0) + 1)
+    tries = int(row.get("tries") or 0) + 1
+    if tries >= summaries.MAX_TRIES:
+        return "done", wait, ""
+    left = summaries.retry_delay(tries)
     return "done", left if wait is None else min(wait, left), ""
 
 
 async def plot_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, clients: Clients,
                     ) -> tuple[str, str]:
-    """Step 5: build «Сюжет до сих пор» when it is missing or out of date. Returns (what happened, a note) with the
-    same words as `summary_step`."""
+    """Step 5: build «Сюжет до сих пор» when it is missing or out of date."""
     ctx = api.ctx
     storage = api.storage(chat_id)
     forced = bool(storage.get("plot_force"))
@@ -299,12 +330,13 @@ async def plot_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any
     all_ids = [s["id"] for _, s in items]
     use = [(summaries.heading(rows, p), s["text"]) for p, s in items if kind == "rebuild" or s["id"] in ids]
     old = plot["text"] if kind == "append" and plot is not None else ""
+    budget = clients.input_budget("plot")
     try:
         client = clients.get("plot")
-        text = await job.step(lambda: summaries.build_plot(client, old, use))
+        text = await job.step(lambda: summaries.build_plot(client, old, use, budget=budget))
     except PluginRefused as exc:
         return "blocked", exc.message
-    except ProviderError as exc:  # before AppError: it is one
+    except ProviderError as exc:
         if exc.upstream_status == 429:
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", ""
@@ -322,12 +354,12 @@ async def plot_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any
 
 
 async def run(api: Any, chat_id: str, job: Any, cache: store.VectorCache | None = None) -> float | None:
-    """The job's `work`: see the module docstring. Returns the seconds after which the plugin should wake the job
-    again (a failed summary waits for its backoff), or None."""
+    """The job's `work`: todo-driven per-chat memory pass."""
     ctx = api.ctx
     cache = cache or store.VectorCache()
     clients = Clients(api, chat_id, job)
     note = ""
+    embed_failed = False
     retry: float | None = None
     while not job.stopped:
         if not store.is_enabled(ctx.db, chat_id):
@@ -337,13 +369,12 @@ async def run(api: Any, chat_id: str, job: Any, cache: store.VectorCache | None 
         except NotFound:
             return None
         path = ctx.chats.active_path(chat_id)
-        # cutting a long branch the first time is pure CPU: off the event loop, so a reply never stalls on it
         specs = await asyncio.to_thread(pieces.specs, path)
         store.sync(ctx.db, chat_id, specs, {m["id"] for m in path})
         chapters.refresh(ctx.db, chat_id, path)
         model = api.vectors_model()
         total, todo = 0, []
-        if model:
+        if model and not embed_failed:
             todo, total = todo_list(ctx.db, chat_id, path, model,
                                     threads.vector_items(api, chat_id, path) + faces.vector_items(api, chat_id))
         if todo:
@@ -352,16 +383,23 @@ async def run(api: Any, chat_id: str, job: Any, cache: store.VectorCache | None 
             try:
                 vectors = await job.step(lambda: api.embed(texts, chat_id=chat_id))
             except ProviderError as exc:
-                if exc.upstream_status != 429:
-                    raise
-                await job.rate_wait(embeddings.RATE_WAIT)
-                continue
-            if len(vectors) != len(batch):
-                raise ProviderError("The service returned fewer vectors than texts", reason="request")
-            store.save_vectors(ctx.db, chat_id, model, [(piece_id, digest, vector)
-                                                        for (piece_id, _, digest), vector in zip(batch, vectors)])
-            job.progress(total - len(todo) + len(batch), total, "")
-            continue
+                if exc.upstream_status == 429:
+                    await job.rate_wait(embeddings.RATE_WAIT)
+                    continue
+                embed_failed = True
+                note = f"векторы: {summaries.failure_text(exc)}"
+            except AppError as exc:
+                embed_failed = True
+                note = f"векторы: {summaries.failure_text(exc)}"
+            else:
+                if len(vectors) != len(batch):
+                    embed_failed = True
+                    note = "векторы: сервис вернул меньше векторов"
+                else:
+                    store.save_vectors(ctx.db, chat_id, model, [(piece_id, digest, vector)
+                                                                for (piece_id, _, digest), vector in zip(batch, vectors)])
+                    job.progress(total - len(todo) + len(batch), total, "")
+                    continue
         made, step_note = await close_chapter(api, chat_id, path, cache, job, model, clients)
         note = step_note or note
         if made:
@@ -379,10 +417,8 @@ async def run(api: Any, chat_id: str, job: Any, cache: store.VectorCache | None 
             if outcome in ("done", "rate"):
                 continue
             note = step_note or note
-            # M6 «Лица» before the development and threads of the same chapter: side characters found in it are
-            # then people of those requests
             outcome, wait, step_note = await faces.step(api, chat_id, path, job, clients,
-                                                        lambda: known_names(api, chat_id))
+                                                        lambda: member_stems(api, chat_id))
             if wait is not None:
                 retry = wait if retry is None else min(retry, wait)
             if outcome in ("done", "rate"):

@@ -41,6 +41,34 @@ def set_enabled(db: Database, chat_id: str, enabled: bool) -> None:
         (chat_id, int(enabled), now_iso()))
 
 
+def chat_settings(db: Database, chat_id: str) -> dict[str, Any]:
+    """Per-chat memory settings dict (model override, last_inject diagnostic, generation counter)."""
+    row = chat_row(db, chat_id)
+    return dict(row["settings"]) if row else {}
+
+
+def update_chat_settings(db: Database, chat_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    """Merge `patch` into the chat's `p_memory_chats.settings` JSON (creating the row with enabled=0 if absent)."""
+    row = chat_row(db, chat_id)
+    settings = dict(row["settings"]) if row else {}
+    settings.update(patch)
+    now = now_iso()
+    db.execute(
+        f"INSERT INTO {CHATS} (chat_id, enabled, settings, updated_at) VALUES (?, 0, ?, ?) "
+        "ON CONFLICT(chat_id) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at",
+        (chat_id, json.dumps(settings, ensure_ascii=False), now))
+    return settings
+
+
+def save_last_inject(db: Database, chat_id: str, info: dict[str, Any]) -> None:
+    update_chat_settings(db, chat_id, {"last_inject": info})
+
+
+def get_last_inject(db: Database, chat_id: str) -> dict[str, Any] | None:
+    found = chat_settings(db, chat_id).get("last_inject")
+    return found if isinstance(found, dict) else None
+
+
 # -- pieces ----------------------------------------------------------------------------------------
 
 
@@ -142,8 +170,8 @@ class VectorCache:
 # -- chapters (migrations/0002_chapters.sql) -------------------------------------------------------
 
 CHAPTERS = "p_memory_chapters"
-CHAPTER_FIELDS = ("id", "chat_id", "first_id", "last_id", "title", "state", "content_hash", "participants", "whole",
-                  "border_by", "reason", "tries", "created_at", "updated_at", "error", "failed_at")
+CHAPTER_FIELDS = ("id", "chat_id", "first_id", "last_id", "title", "gist", "state", "content_hash", "participants",
+                  "whole", "border_by", "reason", "tries", "created_at", "updated_at", "error", "failed_at")
 
 
 def _chapter(row: Any) -> dict[str, Any]:
@@ -172,7 +200,7 @@ def put_chapters(db: Database, rows: list[dict[str, Any]]) -> None:
     with db.transaction() as conn:
         for row in rows:
             values = [json.dumps(row[k], ensure_ascii=False) if k == "participants" else
-                      (int(row[k]) if k == "whole" else row.get(k, "" if k in ("error", "failed_at") else None))
+                      (int(row[k]) if k == "whole" else row.get(k, "" if k in ("error", "failed_at", "gist") else None))
                       for k in CHAPTER_FIELDS]
             conn.execute(
                 f"INSERT INTO {CHAPTERS} ({', '.join(CHAPTER_FIELDS)}) VALUES ({', '.join('?' * len(CHAPTER_FIELDS))}) "
@@ -186,9 +214,9 @@ def delete_chapters(db: Database, ids: list[str]) -> None:
 
 
 def new_chapter(chat_id: str, first_id: str, last_id: str, content_hash: str, participants: list[str], *,
-                by: str = "script", reason: str = "", title: str = "") -> dict[str, Any]:
+                by: str = "script", reason: str = "", title: str = "", gist: str = "") -> dict[str, Any]:
     now = now_iso()
-    return {"id": new_id(), "chat_id": chat_id, "first_id": first_id, "last_id": last_id, "title": title,
+    return {"id": new_id(), "chat_id": chat_id, "first_id": first_id, "last_id": last_id, "title": title, "gist": gist,
             "state": "raw", "content_hash": content_hash, "participants": participants, "whole": False,
             "border_by": by, "reason": reason, "tries": 0, "created_at": now, "updated_at": now,
             "error": "", "failed_at": ""}
@@ -445,7 +473,8 @@ def put_layer_run(db: Database, chat_id: str, chapter_id: str, state: str, error
 THREADS, THREAD_STATES, THREAD_RUNS = "p_memory_threads", "p_memory_thread_states", "p_memory_thread_runs"
 FACE_RUNS = "p_memory_face_runs"  # M6 (0006_faces.sql): which chapters the faces step read
 THREAD_FIELDS = ("id", "chat_id", "kind", "who", "to_whom", "knows", "quote", "message_id", "anchor_id", "chapter_id",
-                 "importance", "keywords", "made_by", "locked", "deleted", "created_at", "updated_at")
+                 "importance", "keywords", "made_by", "locked", "lock_status", "pinned", "deleted",
+                 "created_at", "updated_at")
 STATE_FIELDS = "id, thread_id, anchor_id, status, knows, note, message_id, made_by, created_at"
 
 
@@ -454,6 +483,8 @@ def _thread(row: Any) -> dict[str, Any]:
     out["knows"] = json.loads(out["knows"])
     out["keywords"] = json.loads(out["keywords"])
     out["locked"] = bool(out["locked"])
+    out["lock_status"] = bool(out["lock_status"])
+    out["pinned"] = bool(out["pinned"])
     out["deleted"] = bool(out["deleted"])
     return out
 
@@ -474,7 +505,8 @@ def put_thread(db: Database, row: dict[str, Any]) -> None:
     """Insert or update a whole record row (new, hand edit, undo). An upsert: replacing would cascade its states."""
     sets = ", ".join(f"{k} = excluded.{k}" for k in THREAD_FIELDS if k != "id")
     values = [json.dumps(row[k], ensure_ascii=False) if k in ("knows", "keywords") else
-              (int(row[k]) if k in ("locked", "deleted", "importance") else row[k]) for k in THREAD_FIELDS]
+              (int(bool(row.get(k))) if k in ("locked", "lock_status", "pinned", "deleted") else
+               (int(row[k]) if k == "importance" else row[k])) for k in THREAD_FIELDS]
     db.execute(f"INSERT INTO {THREADS} ({', '.join(THREAD_FIELDS)}) VALUES ({', '.join('?' * len(THREAD_FIELDS))}) "
                f"ON CONFLICT(id) DO UPDATE SET {sets}", values)
 
@@ -485,12 +517,13 @@ def delete_thread(db: Database, thread_id: str) -> None:
 
 def new_thread(chat_id: str, kind: str, who: str, quote: str, anchor_id: str, *, to_whom: str = "",
                knows: list[str] | None = None, message_id: str | None = None, chapter_id: str = "", importance: int = 2,
-               keywords: list[str] | None = None, by: str = "auto", locked: bool = False) -> dict[str, Any]:
+               keywords: list[str] | None = None, by: str = "auto", locked: bool = False,
+               lock_status: bool = False, pinned: bool = False) -> dict[str, Any]:
     now = now_iso()
     return {"id": new_id(), "chat_id": chat_id, "kind": kind, "who": who, "to_whom": to_whom, "knows": knows or [],
             "quote": quote, "message_id": message_id, "anchor_id": anchor_id, "chapter_id": chapter_id,
-            "importance": importance, "keywords": keywords or [], "made_by": by, "locked": locked, "deleted": False,
-            "created_at": now, "updated_at": now}
+            "importance": importance, "keywords": keywords or [], "made_by": by, "locked": locked,
+            "lock_status": lock_status, "pinned": pinned, "deleted": False, "created_at": now, "updated_at": now}
 
 
 def _state(row: Any) -> dict[str, Any]:
@@ -771,3 +804,67 @@ def face_runs(db: Database, chat_id: str) -> dict[str, dict[str, Any]]:
 
 def put_face_run(db: Database, chat_id: str, chapter_id: str, state: str, error: str = "") -> None:
     put_run(db, FACE_RUNS, chat_id, chapter_id, state, error)
+
+
+def reset_runs(db: Database, table: str, chat_id: str, *, only_failed: bool = True,
+               chapter_ids: list[str] | None = None) -> int:
+    """Clear failed (or all) chapter runs of a step so the job tries them again."""
+    if table not in (LAYER_RUNS, THREAD_RUNS, FACE_RUNS):
+        raise ValueError(table)
+    where = "chat_id = ?"
+    args: list[Any] = [chat_id]
+    if only_failed:
+        where += " AND state = 'failed'"
+    if chapter_ids is not None:
+        if not chapter_ids:
+            return 0
+        where += f" AND chapter_id IN ({', '.join('?' * len(chapter_ids))})"
+        args.extend(chapter_ids)
+    cur = db.execute(f"DELETE FROM {table} WHERE {where}", tuple(args))
+    return int(getattr(cur, "rowcount", 0) or 0)
+
+
+def all_memory_chats(db: Database) -> list[dict[str, Any]]:
+    """Every chat that has memory state, chapters, texts, or threads, newest updated first (for Settings)."""
+    rows = db.fetchall(
+        f"""
+        SELECT c.id AS chat_id, c.title AS title, c.updated_at AS updated_at,
+               COALESCE(mc.enabled, 0) AS enabled, COALESCE(mc.settings, '{{}}') AS settings,
+               (SELECT COUNT(*) FROM {CHAPTERS} ch WHERE ch.chat_id = c.id AND ch.state != 'deleted') AS chapters,
+               (SELECT COUNT(*) FROM {CHAPTERS} ch WHERE ch.chat_id = c.id AND ch.state = 'summarized') AS summarized,
+               (SELECT COUNT(*) FROM {CHAPTERS} ch WHERE ch.chat_id = c.id AND ch.state = 'failed') AS failed_chapters,
+               (SELECT COUNT(*) FROM {TEXTS} tx WHERE tx.chat_id = c.id AND tx.kind = 'plot') AS plots,
+               (SELECT COUNT(DISTINCT tx.target) FROM {TEXTS} tx WHERE tx.chat_id = c.id AND tx.kind = 'development') AS layers,
+               (SELECT COUNT(*) FROM {THREADS} th WHERE th.chat_id = c.id AND th.deleted = 0) AS threads,
+               (SELECT COUNT(*) FROM {FACE_CHATS} fc WHERE fc.chat_id = c.id) AS faces
+        FROM chats c
+        LEFT JOIN {CHATS} mc ON mc.chat_id = c.id
+        WHERE mc.chat_id IS NOT NULL
+           OR EXISTS (SELECT 1 FROM {CHAPTERS} ch WHERE ch.chat_id = c.id)
+           OR EXISTS (SELECT 1 FROM {TEXTS} tx WHERE tx.chat_id = c.id)
+           OR EXISTS (SELECT 1 FROM {THREADS} th WHERE th.chat_id = c.id)
+        ORDER BY c.updated_at DESC, c.id
+        """
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        try:
+            settings = json.loads(r["settings"] or "{}")
+        except ValueError:
+            settings = {}
+        out.append({
+            "chat_id": r["chat_id"],
+            "title": r["title"] or "Без названия",
+            "updated_at": r["updated_at"],
+            "enabled": bool(r["enabled"]),
+            "chapters": int(r["chapters"]),
+            "summarized": int(r["summarized"]),
+            "failed_chapters": int(r["failed_chapters"]),
+            "has_plot": int(r["plots"]) > 0,
+            "layers": int(r["layers"]),
+            "threads": int(r["threads"]),
+            "faces": int(r["faces"]),
+            "memory_connection": str(settings.get("memory_connection") or ""),
+            "memory_model_name": str(settings.get("memory_model_name") or ""),
+        })
+    return out

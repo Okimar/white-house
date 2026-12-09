@@ -1,17 +1,14 @@
-"""Texts for the small-model tasks of the memory (pure: no database, no network). ADR 0019 sections 4.2 and 8 (R4).
+"""Texts for the small-model tasks of the memory (pure: no database, no network).
 
 Tasks answered as JSON through `LLMClient.generate_json` (core/structured.py checks the shape):
-  * a chapter's summary: `{"title": str, "summary": str}`. In the language most of the chapter is written in (Q11),
-    past tense, plain narration, no meta talk, about `summary_tokens` tokens;
-  * «Сюжет до сих пор»: `{"plot": str}`, 300-500 tokens, built from the previous plot and the summaries after it
-    (or from the summaries alone), in story order;
-  * M4: «Развитие» layers and «Сейчас:» lines (`LAYER_SCHEMA`), and the self-compression of a too long layer;
-  * M5: «Слово и нити» of a closed chapter (`THREAD_SCHEMA`): new records with exact quotes, status changes;
-  * M6: «Лица», mini-cards of the side characters of a closed chapter (`FACE_SCHEMA`): new ones and updates.
+  * a chapter's summary: `{"title": str, "gist": str, "summary": str}` (plus chunked map-reduce for long chapters);
+  * «Сюжет до сих пор»: `{"plot": str}`, 300-500 tokens;
+  * «Развитие» layers and «Сейчас:» lines (`LAYER_SCHEMA`), and self-compression;
+  * «Слово и нити» (`THREAD_SCHEMA`): free-form categories (`kind`), `pinned`, exact quotes, and status updates;
+  * «Лица» (`FACE_SCHEMA`): mini-cards of side characters;
+  * Active Recall (`RECALL_SCHEMA`): choosing chapters/messages, faces, and threads relevant to the next reply.
 
-The prompts themselves are English (small models follow them best); the answer's language is decided by the text
-it retells, and `problem()` checks it (R4: a summary in the wrong script is refused, asked once more, and then the
-chapter is marked as failed).
+All prompts enforce an explicit `max_tokens` input budget so proxy/provider turn limits are respected.
 """
 
 from __future__ import annotations
@@ -25,8 +22,14 @@ from tavern.providers.base import ChatMessage
 
 SUMMARY_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {"title": {"type": "string"}, "summary": {"type": "string"}},
+    "properties": {"title": {"type": "string"}, "gist": {"type": "string"}, "summary": {"type": "string"}},
     "required": ["title", "summary"],
+    "additionalProperties": False,
+}
+CHUNK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"notes": {"type": "string"}},
+    "required": ["notes"],
     "additionalProperties": False,
 }
 PLOT_SCHEMA: dict[str, Any] = {
@@ -37,7 +40,8 @@ PLOT_SCHEMA: dict[str, Any] = {
 }
 
 PLOT_MIN_TOKENS, PLOT_MAX_TOKENS = 300, 500
-MAX_INPUT_TOKENS = 16000  # a chapter longer than this is shortened message by message (start and end are kept)
+MAX_INPUT_TOKENS = 8000  # default per-request input budget; overridden by connection/plugin settings
+MIN_INPUT_TOKENS = 1200
 MIN_SUMMARY_CHARS = 40
 _LETTER = re.compile(r"[^\W\d_]", re.UNICODE)
 _CYRILLIC = re.compile(r"[Ѐ-ӿ]")
@@ -79,57 +83,133 @@ def problem(summary: str, source: str, target_tokens: int) -> str:
 
 def shorten(text: str, tokens: int) -> str:
     """`text` cut to about `tokens` tokens, keeping its start and end."""
+    if tokens <= 0:
+        return ""
     if estimate_tokens(text) <= tokens:
         return text
+    if tokens < 24:
+        size = token_count.chars_for(text, tokens)
+        return text[:size].rstrip()
     head = token_count.chars_for(text, tokens * 2 // 3)
     tail = token_count.chars_for(text[::-1], tokens - tokens * 2 // 3)
     return text[:head].rstrip() + " [...] " + text[len(text) - tail:].lstrip()
 
 
-def chapter_lines(messages: list[dict[str, Any]]) -> list[str]:
-    """«Name: text» for each message, shortened evenly when the whole would pass MAX_INPUT_TOKENS."""
-    lines = [(m.get("name") or m["role"], " ".join((m.get("content") or "").split())) for m in messages]
-    total = sum(estimate_tokens(text) for _, text in lines)
-    if total > MAX_INPUT_TOKENS and lines:
-        each = max(40, MAX_INPUT_TOKENS // len(lines))
-        lines = [(name, shorten(text, each)) for name, text in lines]
-    return [f"{name}: {text}" for name, text in lines]
+def chapter_lines(messages: list[dict[str, Any]], max_tokens: int = MAX_INPUT_TOKENS) -> list[str]:
+    """«Name: text» for each message, strictly fitting within `max_tokens` (including speaker prefixes)."""
+    raw = [(m.get("name") or m["role"], " ".join((m.get("content") or "").split())) for m in messages]
+    if not raw:
+        return []
+    budget = max(MIN_INPUT_TOKENS // 2, int(max_tokens))
+    formatted = [f"{name}: {text}" for name, text in raw]
+    total = sum(estimate_tokens(line) + 1 for line in formatted)
+    if total <= budget:
+        return formatted
+    # Reserve space for speaker prefixes and shorten message bodies proportionally so total stays <= budget
+    overhead = sum(estimate_tokens(f"{name}: ") + 1 for name, _ in raw)
+    avail = max(len(raw) * 16, budget - overhead)
+    body_tokens = [max(1, estimate_tokens(text)) for _, text in raw]
+    body_sum = sum(body_tokens)
+    out: list[str] = []
+    for (name, text), cost in zip(raw, body_tokens):
+        share = max(16, int(avail * cost / body_sum))
+        out.append(f"{name}: {shorten(text, share)}")
+    # Final safety trim if rounding pushed slightly over budget
+    while len(out) > 1 and sum(estimate_tokens(line) + 1 for line in out) > budget:
+        each = max(16, (budget - overhead) // len(out) - 4)
+        out = [f"{name}: {shorten(text, each)}" for name, text in raw]
+        break
+    return out
+
+
+def default_gist(summary: str) -> str:
+    """Fallback 1-2 sentence gist extracted from a summary when the model left `gist` empty."""
+    clean = " ".join((summary or "").split())
+    if not clean:
+        return ""
+    parts = re.split(r"(?<=[.!?…])\s+", clean)
+    picked = " ".join(parts[:2]).strip()
+    if len(picked) > 220:
+        picked = picked[:217].rstrip() + "…"
+    return picked
 
 
 def summary_messages(messages: list[dict[str, Any]], previous: str, target_tokens: int, note: str = "",
-                     ) -> tuple[list[ChatMessage], str]:
+                     max_tokens: int = MAX_INPUT_TOKENS) -> tuple[list[ChatMessage], str]:
     """The request for one chapter's summary, and the text it retells (for `problem`)."""
-    lines = chapter_lines(messages)
+    prev = shorten(previous, min(600, max(120, max_tokens // 6))) if previous else ""
+    scene_budget = max(600, max_tokens - estimate_tokens(prev) - 450)
+    lines = chapter_lines(messages, max_tokens=scene_budget)
     source = "\n".join(lines)
     system = (f"You write the memory of a long roleplay chat. Retell the scene below as a summary of about "
-              f"{target_tokens} tokens that a reader will use later instead of the full text. Give the chapter a "
-              f"short title of two to six words in the same language.\n{RULES.format(hint=language_hint(source))}")
-    context = f"The story just before this scene (for context only, do not retell it):\n{previous}\n\n" if previous else ""
+              f"{target_tokens} tokens that a reader will use later instead of the full text. Also give:\n"
+              f"- `title`: a short title of two to six words in the same language.\n"
+              f"- `gist`: 1-2 short sentences (at most 35 words) stating the key events and outcome for a chapter index.\n"
+              f"{RULES.format(hint=language_hint(source))}")
+    context = f"The story just before this scene (for context only, do not retell it):\n{prev}\n\n" if prev else ""
     user = f"{context}The scene:\n{source}"
     if note:
         user += f"\n\nYour previous answer was refused: {note}. Answer again."
     return [ChatMessage("system", system), ChatMessage("user", user)], source
 
 
-def plot_messages(old: str, summaries: list[tuple[str, str]], note: str = "") -> tuple[list[ChatMessage], str]:
-    """The request for «Сюжет до сих пор»: the old plot (may be empty) and the chapter summaries after it, as
-    (heading, text) in story order. Returns the request and the text it is built from (for `problem`)."""
-    source = "\n\n".join(f"{head}\n{text}" for head, text in summaries)
+def chunk_summary_messages(messages: list[dict[str, Any]], chunk_idx: int, total_chunks: int,
+                           max_tokens: int = MAX_INPUT_TOKENS, note: str = "") -> tuple[list[ChatMessage], str]:
+    """Map step for a chapter too long for one request: compress a slice of messages into factual notes."""
+    scene_budget = max(600, max_tokens - 400)
+    lines = chapter_lines(messages, max_tokens=scene_budget)
+    source = "\n".join(lines)
+    system = (f"You are compressing part {chunk_idx} of {total_chunks} of a long roleplay scene so it can be merged into "
+              f"a chapter summary later. Write dense factual prose (past tense, third person, same language"
+              f"{language_hint(source)}, 150-350 tokens) keeping all names, actions, places, objects, injuries, "
+              f"promises, secrets and outcomes. No meta talk, no lists.")
+    user = f"Scene part {chunk_idx}/{total_chunks}:\n{source}"
+    if note:
+        user += f"\n\nYour previous answer was refused: {note}. Answer again."
+    return [ChatMessage("system", system), ChatMessage("user", user)], source
+
+
+def merge_chunk_summaries_messages(parts: list[str], previous: str, target_tokens: int, note: str = "",
+                                   max_tokens: int = MAX_INPUT_TOKENS) -> tuple[list[ChatMessage], str]:
+    """Reduce step: combine chunk notes into final {title, gist, summary}."""
+    prev = shorten(previous, min(500, max(120, max_tokens // 6))) if previous else ""
+    avail = max(600, max_tokens - estimate_tokens(prev) - 450)
+    joined = "\n\n".join(f"Part {i}:\n{p}" for i, p in enumerate(parts, 1))
+    source = shorten(joined, avail)
+    system = (f"You write the memory of a long roleplay chat. Merge the sequential scene notes below into one cohesive "
+              f"chapter summary of about {target_tokens} tokens, plus:\n"
+              f"- `title`: a short title of two to six words in the same language.\n"
+              f"- `gist`: 1-2 short sentences (at most 35 words) stating the key events and outcome for a chapter index.\n"
+              f"{RULES.format(hint=language_hint(source))}")
+    context = f"The story just before this scene (for context only, do not retell it):\n{prev}\n\n" if prev else ""
+    user = f"{context}Scene notes in order:\n{source}"
+    if note:
+        user += f"\n\nYour previous answer was refused: {note}. Answer again."
+    return [ChatMessage("system", system), ChatMessage("user", user)], source
+
+
+def plot_messages(old: str, summaries: list[tuple[str, str]], note: str = "",
+                  max_tokens: int = MAX_INPUT_TOKENS) -> tuple[list[ChatMessage], str]:
+    """The request for «Сюжет до сих пор»: the old plot and chapter summaries in story order."""
+    old_text = shorten(old, min(700, max(200, max_tokens // 5))) if old else ""
+    avail = max(600, max_tokens - estimate_tokens(old_text) - 450)
+    raw_source = "\n\n".join(f"{head}\n{text}" for head, text in summaries)
+    source = shorten(raw_source, avail)
     system = (f"You keep the running plot of a long roleplay chat. Write \"the story so far\" of {PLOT_MIN_TOKENS} to "
               f"{PLOT_MAX_TOKENS} tokens: the main line of events in story order, who the main characters are and "
               f"where things stand now (relationships, open goals and promises). Compress older parts more than "
-              f"newer ones.\n{RULES.format(hint=language_hint(source or old))}")
+              f"newer ones.\n{RULES.format(hint=language_hint(source or old_text))}")
     parts = []
-    if old:
-        parts.append(f"The story so far, as it was written before:\n{old}")
+    if old_text:
+        parts.append(f"The story so far, as it was written before:\n{old_text}")
     parts.append("New chapters to work in, in story order:\n" + source)
     user = "\n\n".join(parts)
     if note:
         user += f"\n\nYour previous answer was refused: {note}. Answer again."
-    return [ChatMessage("system", system), ChatMessage("user", user)], source + old
+    return [ChatMessage("system", system), ChatMessage("user", user)], source + old_text
 
 
-# -- M4: «Развитие персонажа» and «Сейчас:» lines -------------------------------------------------
+# -- «Развитие персонажа» and «Сейчас:» lines -------------------------------------------------
 
 LAYER_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -158,14 +238,12 @@ NOW_LINE_MAX_CHARS = 300
 
 
 def layer_messages(scene: str, people: list[dict[str, str]], entries: list[dict[str, str]], target_tokens: int,
-                   note: str = "") -> tuple[list[ChatMessage], str]:
-    """The request of the development step for one closed chapter.
-
-    `scene`: the chapter's summary, or its text when it has none. `people`: [{code, name, card, old}] the characters
-    whose layer is to be updated (card = the card's short description, old = the layer as it is on this branch).
-    `entries`: [{code, title, text, old}] lorebook bubbles the chapter mentions, for «Сейчас:» lines ([] = none
-    asked). Returns the request and the scene (for the language check)."""
-    hint = language_hint(scene)
+                   note: str = "", max_tokens: int = MAX_INPUT_TOKENS) -> tuple[list[ChatMessage], str]:
+    """The request of the development step for one closed chapter, bounded within `max_tokens`."""
+    budget = max(MIN_INPUT_TOKENS, int(max_tokens))
+    scene_budget = max(400, int(budget * 0.45))
+    scene_text = shorten(scene, scene_budget)
+    hint = language_hint(scene_text)
     parts = ["You keep the memory of a long roleplay chat."]
     if people:
         parts.append(
@@ -184,20 +262,24 @@ def layer_messages(scene: str, people: list[dict[str, str]], entries: list[dict[
     parts.append(LAYER_RULES.format(hint=hint))
     parts.append('Answer as JSON: {"layers": [{"who": "<code>", "text": "..."}], '
                  '"now_lines": [{"entry": "<code>", "line": "..."}]}.')
+    rest_budget = max(300, budget - estimate_tokens(scene_text) - 500)
+    per_person = max(120, min(400, rest_budget // max(1, len(people) + len(entries))))
     user: list[str] = []
     if people:
         user.append("Characters:\n" + "\n\n".join(
-            f"{p['code']}: {p['name']}\nCard: {shorten(p['card'], 300) or '(none)'}\nOld layer: {p['old'] or '(none yet)'}"
+            f"{p['code']}: {p['name']}\nCard: {shorten(p['card'], per_person // 2) or '(none)'}\n"
+            f"Old layer: {shorten(p['old'], per_person) or '(none yet)'}"
             for p in people))
     if entries:
         user.append("World entries:\n" + "\n\n".join(
-            f"{e['code']}: {e['title']}\nText: {shorten(e['text'], 200)}\nOld line: {e['old'] or '(none)'}"
+            f"{e['code']}: {e['title']}\nText: {shorten(e['text'], min(200, per_person // 2))}\n"
+            f"Old line: {e['old'] or '(none)'}"
             for e in entries))
-    user.append(f"The scene that just ended:\n{scene}")
+    user.append(f"The scene that just ended:\n{scene_text}")
     text = "\n\n".join(user)
     if note:
         text += f"\n\nYour previous answer was refused: {note}. Answer again."
-    return [ChatMessage("system", "\n".join(parts)), ChatMessage("user", text)], scene
+    return [ChatMessage("system", "\n".join(parts)), ChatMessage("user", text)], scene_text
 
 
 def compress_messages(name: str, text: str, target_tokens: int) -> list[ChatMessage]:
@@ -229,87 +311,105 @@ def cut_to(text: str, tokens: int) -> str:
     return (head[:end + 1] if end > size // 2 else head.rstrip() + "…").strip()
 
 
-# -- M5: «Слово и нити» ---------------------------------------------------------------------------
+# -- «Слово и нити» (free-form categories + pinned + status lifecycle) -------------------------------
 
-THREAD_KINDS = ("promise", "vow", "claim", "debt", "secret", "quest")
+THREAD_KINDS = ("promise", "vow", "claim", "debt", "secret", "quest")  # legacy keys only, free-form kinds accepted
 _NUMBER = {"type": ["integer", "string"]}
 THREAD_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "new": {"type": "array", "items": {
             "type": "object",
-            "properties": {"kind": {"type": "string"}, "who": {"type": "string"}, "to": {"type": "string"},
-                           "quote": {"type": "string"}, "message_no": _NUMBER, "importance": _NUMBER,
-                           "knows": {"type": "array", "items": {"type": "string"}}},
-            "required": ["kind", "who", "quote", "message_no"]}},
+            "properties": {
+                "kind": {"type": "string"},
+                "pinned": {"type": "boolean"},
+                "who": {"type": "string"},
+                "to": {"type": "string"},
+                "quote": {"type": "string"},
+                "message_no": _NUMBER,
+                "importance": _NUMBER,
+                "knows": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["kind", "who", "quote", "message_no"],
+        }},
         "changes": {"type": "array", "items": {
             "type": "object",
-            "properties": {"id": {"type": "string"}, "status": {"type": "string"}, "message_no": _NUMBER,
-                           "note": {"type": "string"}, "told": {"type": "array", "items": {"type": "string"}}},
-            "required": ["id", "status"]}},
+            "properties": {
+                "id": {"type": "string"},
+                "status": {"type": "string"},
+                "message_no": _NUMBER,
+                "note": {"type": "string"},
+                "told": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["id", "status"],
+        }},
     },
     "required": ["new", "changes"],
 }
-THREAD_KIND_RULES = {
-    "promise": "promise: someone promised to do (or not to do) something, for someone or in general",
-    "vow": "vow: a vow or a principle about oneself, a line they will never cross or always keep "
-           "(«I will never do that!», «I never leave a friend behind»)",
-    "claim": "claim: something a character stated about themselves or about the world that they or others may later "
-             "be held to (who they are, what they own or can do, what is true)",
-    "debt": "debt: a debt, a deal, a bargain or an agreement between characters (who owes what to whom)",
-    "secret": "secret: a secret a character told someone; `knows` lists everyone who knows it now (the teller too)",
-    "quest": "quest: a task or quest a character took on or was given",
-}
 
 
-def thread_lines(messages: list[dict[str, Any]], user_name: str = "") -> list[str]:
-    """«№N Name: text» for each message (N = the number the chat shows; the user's own messages under the persona's
-    name, as in the list of people), shortened like `chapter_lines`."""
-    lines = [(int(m["depth"]) + 1, m.get("name") or (user_name if m["role"] == "user" and user_name else m["role"]),
-              " ".join((m.get("content") or "").split())) for m in messages]
-    total = sum(estimate_tokens(text) for _, _, text in lines)
-    if total > MAX_INPUT_TOKENS and lines:
-        each = max(40, MAX_INPUT_TOKENS // len(lines))
-        lines = [(n, name, shorten(text, each)) for n, name, text in lines]
-    return [f"№{n} {name}: {text}" for n, name, text in lines]
+def thread_lines(messages: list[dict[str, Any]], user_name: str = "",
+                 max_tokens: int = MAX_INPUT_TOKENS) -> list[str]:
+    """«№N Name: text» for each message, strictly fitting within `max_tokens`."""
+    raw = [(int(m["depth"]) + 1, m.get("name") or (user_name if m["role"] == "user" and user_name else m["role"]),
+            " ".join((m.get("content") or "").split())) for m in messages]
+    if not raw:
+        return []
+    budget = max(MIN_INPUT_TOKENS // 2, int(max_tokens))
+    formatted = [f"№{n} {name}: {text}" for n, name, text in raw]
+    if sum(estimate_tokens(line) + 1 for line in formatted) <= budget:
+        return formatted
+    overhead = sum(estimate_tokens(f"№{n} {name}: ") + 1 for n, name, _ in raw)
+    avail = max(len(raw) * 16, budget - overhead)
+    costs = [max(1, estimate_tokens(text)) for _, _, text in raw]
+    total = sum(costs)
+    return [f"№{n} {name}: {shorten(text, max(16, int(avail * c / total)))}" for (n, name, text), c in zip(raw, costs)]
 
 
 def thread_messages(lines: list[str], people: list[dict[str, str]], open_threads: list[dict[str, str]], *,
-                    quests: bool) -> list[ChatMessage]:
-    """The request of the threads step for one closed chapter.
-
-    `lines`: the scene, numbered (`thread_lines`). `people`: [{code, name}] the characters and the user's persona.
-    `open_threads`: [{code, kind, who, to, quote, status}] the records still open on this branch, so the model can
-    say which of them the scene kept, broke or dropped (and to whom a secret was told)."""
-    kinds = [THREAD_KIND_RULES[k] for k in THREAD_KINDS if k != "quest" or quests]
+                    quests: bool = True, max_tokens: int = MAX_INPUT_TOKENS) -> list[ChatMessage]:
+    """The request of the threads step for one closed chapter (or status review), bounded within `max_tokens`."""
+    hint = language_hint("\n".join(lines))
     system = "\n".join([
-        "You keep the memory of a long roleplay chat: what the characters gave their word about. Read the scene "
-        "(each message has its number) and answer two things.",
-        "1. New records: what someone in this scene promised, vowed, claimed, agreed or owes, or a secret they told. "
-        "Kinds:\n- " + "\n- ".join(kinds),
-        "For each record: `kind`; `who` gave their word (a code from the list of people); `to` whom (a code, or \"\" "
-        "for everyone or the world); `quote`: the EXACT words from that message, copied character for character, one "
-        "or two sentences, never retold; `message_no`: the number of that message; `importance`: 1 minor, 2 matters, "
-        "3 key to the story; `knows`: for a secret, the codes of everyone who knows it now.",
-        "2. Changes of the open records listed (by their code T1, T2...): `status` kept (it was fulfilled), broken (it "
-        "was broken), dropped (it no longer stands: released, cancelled, made moot), or active (it stands again); "
-        "`message_no` where it happened; `note`: a few words why. A secret told to someone more: its code with "
-        "`told`: the codes of the new listeners, and `status` active.",
-        "Only what the scene really says. Small talk, wishes, threats in the heat of the moment and plans with no "
-        "word given are not records. Do not repeat an open record as new. Empty lists are fine. No meta talk.",
-        'Answer as JSON: {"new": [{"kind": "...", "who": "C1", "to": "C2", "quote": "...", "message_no": 12, '
-        '"importance": 2, "knows": []}], "changes": [{"id": "T1", "status": "kept", "message_no": 15, "note": "..."}]}.',
+        "You keep the memory of a long roleplay chat: commitments, vows, promises, deals, debts, secrets, threats, "
+        "tasks, prophecies, or key facts/claims characters gave their word on. Read the scene (each message has its "
+        "number) and answer two things.",
+        f"1. New records: important commitments or turning-point statements in this scene. Use a short free-form "
+        f"`kind` in the language of the scene{hint} (1-3 words, e.g. обещание, клятва, сделка, долг, тайна, угроза, "
+        f"задание, уговор, запрет — pick whatever fits naturally, do NOT force everything into fixed labels)."
+        + (" Include tasks/quests when taken." if quests else " Skip trivial quests."),
+        "For each record: `kind` (short label); `pinned` (true ONLY for enduring vows/principles/rules the character "
+        "must always keep in mind, else false); `who` (code from People); `to` (code, or \"\" for everyone/world); "
+        "`quote` (EXACT words copied character for character from that message, 1-2 sentences, never paraphrased); "
+        "`message_no` (message number); `importance` (1 minor, 2 matters, 3 key); `knows` (for secrets, codes of "
+        "everyone who knows it now, teller included).",
+        "2. Status updates of the Open records listed (T1, T2...): check EVERY open record carefully against the scene! "
+        "If an obligation, promise, deal, debt, or task was fulfilled -> `kept`; violated/betrayed -> `broken`; "
+        "cancelled, released, forgiven, expired or made moot -> `dropped`; if a secret was told to someone new -> "
+        "`told` with their codes and `status` `active`. Include `message_no` and a few words `note` why.",
+        "Only what the scene really says. Small talk and idle chatter are not records. Do not repeat an open record "
+        "as new. Empty lists are fine. No meta talk.",
+        'Answer as JSON: {"new": [{"kind": "...", "pinned": false, "who": "C1", "to": "C2", "quote": "...", '
+        '"message_no": 12, "importance": 2, "knows": []}], '
+        '"changes": [{"id": "T1", "status": "kept", "message_no": 15, "note": "..."}]}.',
     ])
-    user = ["People:\n" + "\n".join(f"{p['code']}: {p['name']}" for p in people)]
+    people_block = "People:\n" + "\n".join(f"{p['code']}: {p['name']}" for p in people)
+    open_block = ""
     if open_threads:
-        user.append("Open records:\n" + "\n".join(
+        open_block = "Open records:\n" + "\n".join(
             f"{t['code']}: {t['kind']} of {t['who']}{' to ' + t['to'] if t['to'] else ''} ({t['status']}): "
-            f"«{t['quote']}»" for t in open_threads))
-    user.append("The scene:\n" + "\n".join(lines))
+            f"«{shorten(t['quote'], 80)}»" for t in open_threads)
+    overhead = estimate_tokens(system) + estimate_tokens(people_block) + estimate_tokens(open_block) + 200
+    scene_budget = max(500, int(max_tokens) - overhead)
+    scene_text = shorten("\n".join(lines), scene_budget)
+    user = [people_block]
+    if open_block:
+        user.append(open_block)
+    user.append("The scene:\n" + scene_text)
     return [ChatMessage("system", system), ChatMessage("user", "\n\n".join(user))]
 
 
-# -- M6: «Лица», mini-cards of side characters ------------------------------------------------------
+# -- «Лица», mini-cards of side characters ---------------------------------------------------------
 
 FACE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -325,15 +425,10 @@ FACE_SCHEMA: dict[str, Any] = {
 
 
 def face_messages(lines: list[str], main: list[str], known: list[dict[str, Any]], target_tokens: int,
-                  note: str = "") -> tuple[list[ChatMessage], str]:
-    """The request of the faces step for one closed chapter.
-
-    `lines`: the scene («Name: text» per message). `main`: names of the main characters (members, the user's persona,
-    lorebook entries): never a mini-card for them. `known`: [{code, name, aliases, card, locked}] side characters
-    already known who appear in the scene: their card is updated (a locked one is only listed, not to be changed).
-    Returns the request and the scene (for the language check)."""
-    scene = "\n".join(lines)
-    hint = language_hint(scene)
+                  note: str = "", max_tokens: int = MAX_INPUT_TOKENS) -> tuple[list[ChatMessage], str]:
+    """The request of the faces step for one closed chapter, bounded within `max_tokens`."""
+    raw_scene = "\n".join(lines)
+    hint = language_hint(raw_scene)
     system = "\n".join([
         "You keep the memory of a long roleplay chat: its side characters, people without their own character card "
         "(an innkeeper, a guard, a merchant, a neighbour). Read the scene and write a short card for each side "
@@ -351,13 +446,65 @@ def face_messages(lines: list[str], main: list[str], known: list[dict[str, Any]]
         'Answer as JSON: {"faces": [{"face": "F1", "name": "...", "aliases": ["..."], "card": "..."}]}. '
         "An empty list is fine.",
     ])
-    user = [f"Main characters: {', '.join(main) if main else '(none)'}"]
+    known_block = ""
     if known:
-        user.append("Known side characters:\n" + "\n\n".join(
+        known_block = "Known side characters:\n" + "\n\n".join(
             f"{f['code']}: {f['name']}{' (also: ' + ', '.join(f['aliases']) + ')' if f['aliases'] else ''}"
-            f"{' [locked]' if f['locked'] else ''}\nCard: {f['card'] or '(empty)'}" for f in known))
+            f"{' [locked]' if f['locked'] else ''}\nCard: {f['card'] or '(empty)'}" for f in known)
+    main_line = f"Main characters: {', '.join(main) if main else '(none)'}"
+    overhead = estimate_tokens(system) + estimate_tokens(main_line) + estimate_tokens(known_block) + 200
+    scene = shorten(raw_scene, max(500, int(max_tokens) - overhead))
+    user = [main_line]
+    if known_block:
+        user.append(known_block)
     user.append("The scene:\n" + scene)
     text = "\n\n".join(user)
     if note:
         text += f"\n\nYour previous answer was refused: {note}. Answer again."
     return [ChatMessage("system", system), ChatMessage("user", text)], scene
+
+
+# -- Active Recall (pre-reply memory lookup) -------------------------------------------------------
+
+RECALL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "chapters": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "mode": {"type": "string"},
+                "from_no": _NUMBER,
+                "to_no": _NUMBER,
+            },
+            "required": ["id", "mode"],
+        }},
+        "faces": {"type": "array", "items": {"type": "string"}},
+        "threads": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["chapters", "faces", "threads"],
+}
+
+
+def recall_messages(recent: list[str], chapter_index: list[str], face_list: list[str],
+                    thread_list: list[str]) -> list[ChatMessage]:
+    """Compact prompt asking the memory model which chapters/message ranges, faces, and threads to load for this reply."""
+    system = "\n".join([
+        "You are the memory retriever for a roleplay chat. Given the latest conversation lines and an index of past "
+        "chapters, side characters (faces), and active commitments/threads, pick ONLY what is needed for the next reply.",
+        "For chapters (by code C1, C2...):",
+        "- mode=\"summary\": load the chapter's summary (good for general context).",
+        "- mode=\"messages\" with `from_no` and `to_no`: load the EXACT verbatim dialogue messages from that range "
+        "(use when exact wording, details, numbers, or a specific exchange matters).",
+        "Pick at most 3 chapters, 4 faces (F1...), and 6 threads (T1...). If nothing past is needed, return empty lists.",
+        'Answer as JSON: {"chapters": [{"id": "C1", "mode": "messages", "from_no": 12, "to_no": 16}], '
+        '"faces": ["F1"], "threads": ["T1"]}.',
+    ])
+    parts = ["Latest messages:\n" + "\n".join(recent)]
+    if chapter_index:
+        parts.append("Chapters index:\n" + "\n".join(chapter_index))
+    if face_list:
+        parts.append("Side characters (faces):\n" + "\n".join(face_list))
+    if thread_list:
+        parts.append("Active commitments / threads:\n" + "\n".join(thread_list))
+    return [ChatMessage("system", system), ChatMessage("user", "\n\n".join(parts))]

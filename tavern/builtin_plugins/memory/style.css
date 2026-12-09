@@ -1,31 +1,48 @@
-/* 🧠 Память++: the «Память» window. Sizes from the app's variables; 44px targets. */
-.memory-window { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
-.memory-switch { display: flex; align-items: center; gap: 8px; min-height: var(--tap); }
-.memory-switch input[type="checkbox"] { width: 24px; height: 24px; flex: none; }
+/* 🧠 Память++ v2: the «Память» window & Settings summary browser. Sizes from app variables; 44px touch targets. */
+.memory-window { display: flex; flex-direction: column; gap: 8px; min-height: 0; max-width: 100%; }
+.memory-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.memory-switch { display: flex; align-items: center; gap: 8px; min-height: var(--tap); font-size: var(--text-sm); cursor: pointer; }
+.memory-switch input[type="checkbox"],
+.memory-window input[type="checkbox"] { width: 22px; height: 22px; min-height: 0; flex: none; margin: 0; }
+.memory-model-chip { display: inline-flex; align-items: center; gap: 6px; min-height: var(--tap); padding: 4px 12px;
+  font-size: var(--text-sm); border-radius: var(--radius-sm); border: 1px solid var(--line);
+  background: var(--raised); color: var(--fg); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.memory-model-chip.own { border-color: var(--accent); color: var(--accent); }
 .memory-hint { margin: 0; font-size: var(--text-sm); line-height: 1.45; color: var(--muted); text-wrap: pretty; }
+.memory-error-banner { border: 1px solid var(--danger, #c64646); border-radius: var(--radius-sm); padding: 8px 10px;
+  background: color-mix(in srgb, var(--danger, #c64646) 10%, transparent); display: flex; flex-direction: column; gap: 6px; font-size: var(--text-sm); }
+.memory-error-banner p { margin: 0; overflow-wrap: anywhere; }
+.memory-diag { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 6px 10px; font-size: var(--text-sm); }
+.memory-diag summary { cursor: pointer; min-height: var(--tap); display: flex; align-items: center; font-weight: 500; }
+.memory-diag-body { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; }
+.memory-diag-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.memory-diag-list li { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); padding-top: 4px; }
 .memory-toolbar { display: flex; gap: 8px; flex-wrap: wrap; }
 .memory-toolbar button { min-height: var(--tap); }
-.memory-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.memory-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .memory-chapter { border: 1px solid var(--line); border-radius: var(--radius-sm);
   transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out); }
 .memory-chapter.deleted { opacity: .6; }
 .memory-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: var(--tap);
   border: 0; background: transparent; text-align: left; font-size: var(--text-sm); cursor: pointer;
-  padding: 4px 8px; border-radius: var(--radius-sm);
+  padding: 6px 8px; border-radius: var(--radius-sm);
   transition: background-color 120ms var(--ease-out), transform 120ms var(--ease-out); }
 .memory-row:hover { background: var(--raised); }
 .memory-row:active { background: color-mix(in srgb, var(--fg) 6%, var(--raised)); transform: scale(0.99); }
 .memory-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .memory-row-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .memory-state { flex: none; font-size: var(--text-sm); color: var(--accent); font-weight: 500; font-variant-numeric: tabular-nums; }
-.memory-sheet { display: flex; flex-direction: column; gap: 8px; padding: 0 8px 8px; font-size: var(--text-sm); line-height: 1.45; }
+.memory-sheet { display: flex; flex-direction: column; gap: 8px; padding: 4px 8px 10px; font-size: var(--text-sm); line-height: 1.45; }
 .memory-sheet p { margin: 0; overflow-wrap: anywhere; word-break: break-word; }
 .memory-preview { color: var(--text2); overflow-wrap: anywhere; line-height: 1.45; text-wrap: pretty; }
-.memory-field { display: flex; gap: 8px; align-items: center; }
-.memory-field input { flex: 1; min-width: 0; min-height: var(--tap); font-size: 16px; }
+.memory-field { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.memory-field input:not([type="checkbox"]) { flex: 1 1 160px; min-width: 0; min-height: var(--tap); font-size: 16px; box-sizing: border-box; }
+.memory-field button { min-height: var(--tap); }
 .memory-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.memory-actions button { flex: 1 1 140px; min-height: var(--tap); }
-.memory-actions button, .memory-transfer button, .memory-bulk > button {
+.memory-actions button { flex: 1 1 130px; min-height: var(--tap); }
+.memory-quick-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 8px 8px; }
+.memory-quick-actions button { flex: 1 1 auto; min-height: var(--tap); font-size: var(--text-sm); padding: 4px 10px; }
+.memory-actions button, .memory-transfer button, .memory-bulk > button, .memory-quick-actions button {
   transition: transform 120ms var(--ease-out), background-color 120ms var(--ease-out), border-color 120ms var(--ease-out); }
 .memory-actions button:hover:not(:disabled), .memory-transfer button:hover:not(:disabled), .memory-bulk > button:hover:not(:disabled) {
   background: var(--raised); }
@@ -34,27 +51,30 @@
 .memory-actions button:focus-visible, .memory-transfer button:focus-visible, .memory-bulk > button:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 1px; }
 .memory-summary { display: flex; flex-direction: column; gap: 8px; }
-.memory-label { font-weight: 600; font-size: var(--text-sm); color: var(--fg); }
+.memory-label { font-weight: 600; font-size: var(--text-sm); color: var(--fg); margin: 4px 0 0; }
 .memory-text { width: 100%; box-sizing: border-box; min-height: calc(var(--tap) * 2); font-size: 16px; font-family: var(--font);
   background: var(--dialog-bg); color: var(--fg); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 12px; resize: vertical; }
 .memory-text:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }
 .memory-versions { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .memory-versions li { border-top: 1px solid var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 4px; }
-.memory-member { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; border-top: 1px solid var(--line); }
+.memory-member { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; border-top: 1px solid var(--line); padding-bottom: 4px; }
 .memory-member strong { flex: 1 1 100%; padding-top: 8px; }
 .memory-transfer { display: flex; flex-direction: column; gap: 8px; }
 .memory-transfer button { min-height: var(--tap); }
-/* M5: «Слово и нити» */
 .memory-filter { display: flex; flex-wrap: wrap; gap: 8px; }
 .memory-filter > * { flex: 1 1 140px; min-width: 0; }
+.memory-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.memory-chip { min-height: var(--tap); padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line);
+  background: transparent; font-size: var(--text-sm); cursor: pointer; }
+.memory-chip[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .memory-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
 .memory-grid label, .memory-grid-label { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.memory-knows { border: 1px solid var(--line); border-radius: var(--radius-sm); margin: 0; padding: 0 8px; }
+.memory-knows { border: 1px solid var(--line); border-radius: var(--radius-sm); margin: 0; padding: 0 8px 8px; }
 .memory-link { align-self: flex-start; min-height: var(--tap); }
-/* M6: «Лица» */
-.memory-search { min-height: var(--tap); font-size: 16px; box-sizing: border-box; }
-.memory-grid input { min-height: var(--tap); font-size: 16px; min-width: 0; box-sizing: border-box; }
+.memory-search { min-height: var(--tap); font-size: 16px; box-sizing: border-box; width: 100%; }
+.memory-grid input:not([type="checkbox"]) { min-height: var(--tap); font-size: 16px; min-width: 0; box-sizing: border-box; width: 100%; }
 .memory-bulk { display: flex; flex-direction: column; gap: 4px; }
 .memory-bulk > button { min-height: var(--tap); }
-.memory-file { display: flex; flex-direction: column; gap: 4px; min-height: var(--tap); font-size: 16px; }
-.memory-file input { min-height: var(--tap); font-size: 16px; max-width: 100%; }
+.memory-overview-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.memory-overview-head button { min-height: var(--tap); }
+.memory-overview-badges { font-size: var(--text-sm); color: var(--muted); }

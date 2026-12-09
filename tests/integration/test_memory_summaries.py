@@ -328,9 +328,9 @@ async def summarized_chat(client, ctx, fake_llm, *, window=200, settings=None, s
     """30 messages in two closed chapters with summaries; the window keeps only the newest few."""
     _, chat_id, ids = await chapter_chat(client, ctx, fake_llm, 30, {12: "*** Глава", 24: "*** Ещё"}, run=False,
                                          window=window, pad="unique",
-                                         settings=settings)
+                                         settings={"recall": False, **(settings or {})})
     await models_on(client, summaries=True, **{"tail_percent": 20, "tail_min": 4, "memory_tokens": 600,
-                                               **(settings or {})})
+                                               "recall": False, **(settings or {})})
     fake_llm.queue(answer("Таверна", summary), answer("Лес", "Анна шла через лес до самой ночи и встретила там "
                                                             "старого кузнеца Тимофея у костра."))
     await switch(client, chat_id)
@@ -433,7 +433,7 @@ async def test_group_chat_a_member_gets_only_chapters_they_were_in_unless_they_r
         extra = {"character_id": who["id"], "name": who["name"]} if role == "assistant" else {}
         text = "*** Глава" if i in (12, 24) else unique(i)
         say(ctx, chat_id, role, text, **extra)
-    await models_on(client, summaries=True, tail_percent=20, tail_min=4, memory_tokens=600)
+    await models_on(client, summaries=True, tail_percent=20, tail_min=4, memory_tokens=600, recall=False)
     fake_llm.queue(answer("Таверна"), answer("Лес", "Боб шёл через лес до самой ночи и встретил кузнеца у костра."))
     await switch(client, chat_id)
     await idle(ctx, chat_id)
@@ -459,7 +459,8 @@ async def test_review_regression_in_window_hits_do_not_take_the_budget_from_left
     """M3 review: the plugin cut its offers to its own budget BEFORE the window was known, by score. Recent messages
     (still in the window) share the query's words, so they took the whole budget and the old message that was really
     left out was never offered. Now every offer goes to the assembler ranked; it skips those still in the window."""
-    setup = await boot(client, ctx, window=900, settings={"tail_percent": 10, "tail_min": 2, "memory_tokens": 150})
+    setup = await boot(client, ctx, window=900, settings={"tail_percent": 10, "tail_min": 2, "memory_tokens": 150,
+                                                          "recall": False})
     chat_id = setup["chat"]["id"]
     for i in range(40):
         role = "user" if i % 2 == 0 else "assistant"

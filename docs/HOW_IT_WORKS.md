@@ -683,33 +683,38 @@ The four places:
 
 ## 7. Memory++, notes, multi-character turns
 
-### 7.1 Memory++ in the prompt (ADR 0019, `builtin_plugins/memory/`)
+### 7.1 Memory++ v2 in the prompt (ADR 0019, `builtin_plugins/memory/`)
 
 The plugin is off by default and on per chat (`store.is_enabled`). Its server part registers in `server.py`:
 - `meaning.wanted` → `inject.wants_meaning`;
 - `chat.before_generate` (priority 50) → `inject.contribute`;
-- `prompt.built` → `inject.record_hits` (which chapters really went, for the sticky rule).
+- `prompt.built` → `inject.record_hits` (which chapters went for the sticky rule, plus `last_inject` diagnostics).
 
-It makes no model call while a reply is built. It reuses `job.meaning` (the reply's one embedding request).
+Before replying, if `recall` is enabled and the plugin has model access, `recall.active_recall` optionally makes one
+fast JSON call (`RECALL_SCHEMA`, bounded timeout, non-blocking on failure) to choose chapters (`mode="summary"` or
+exact verbatim `"messages"`), faces, or open threads needed right now. All background summarization uses adaptive input
+budgets (`Clients.input_budget`), sequential chunked map-reduce for oversized chapters, and `LLMClient.generate_json`
+overflow fast-fail without double-sending.
 
 `contribute` adds, in this order:
 
 | What | How it enters `PromptInput` | Where it lands |
 |---|---|---|
-| «Сюжет до сих пор» | `values["summary"]` (always), and when the window is known also `Extra(if_dropped=True)` | `{{summary}}`, and the memory slot when anything was left out |
-| «Развитие» per member (M4, `layers.contribute`) | `Extra(place="after_card", owner, drop_rank=60)`; the user's own development without a «me» member goes to `place="memory"` | right after that member's card, dropped together with the member |
-| «Сейчас:» lines (M4) | appended to `prompt.lore_rewritten[block_id]` | inside that lore entry's text |
-| Vows (M5, `threads.contribute`) | `Extra(place="after_card" or "memory", drop_rank=58)` | after the speaker's card |
-| Threads the speaker may know (M5) | `Extra(drop_rank=45)` | memory slot |
-| Faces (M6, `faces.contribute`) | `Extra(drop_rank=40)` | memory slot |
-| Documents (M8, `docs.contribute`) | `Extra(drop_rank=30)` | memory slot |
-| Chapters / pieces (M2/M3) | `Extra(covers=(first,last), order, group)`, ranked, at most 40; `tail_from`, `memory_reserve = memory_percent (15%) of the window, ≥ memory_tokens` | memory slot, **only** when every covered message was cut, and in story order |
+| `[Оглавление истории]` (`recall.chapter_index`) | `Extra(place="memory", drop_rank=55, order=-2)` | always sent when closed chapters exist on the branch, even at 200k context |
+| Active Recall (`recall.active_recall`) | `Extra(place="memory", drop_rank=70 / 42)` | memory slot (`messages` verbatim slice or full chapter summary) |
+| «Сюжет до сих пор» | `values["summary"]` (always), and when trimmed also `Extra(if_dropped=True)` | `{{summary}}`, and the memory slot when anything was left out |
+| «Развитие» per member (`layers.contribute`) | `Extra(place="after_card", owner, drop_rank=60)`; covers present + mentioned members, persona, and faces | right after that member's card, dropped together with the member |
+| «Сейчас:» lines | appended to `prompt.lore_rewritten[block_id]` | inside that lore entry's text |
+| Pinned vows/rules (`threads.contribute`) | `Extra(place="after_card" or "memory", drop_rank=58)` for `pinned=True` active records | after the speaker's card |
+| Threads the speaker may know | `Extra(drop_rank=45)`; free-form `kind`, closed (`kept`/`dropped`) excluded | memory slot |
+| Faces (`faces.contribute`) | `Extra(drop_rank=40)`; side-character exclusion never reads lorebook titles | memory slot |
+| Passive chapters / pieces | `Extra(covers=(first,last), order, group)`, ranked, at most 40, deduplicated against recall | memory slot, **only** when every covered message was cut, and in story order |
 
-- Conditional extras (`covers` or `if_dropped`) are considered in the plugin's ranking and placed by `order`.
+- Conditional extras (`covers` or `if_dropped`) are considered in the plugin's ranking and placed by `order`. History is
+  never dropped to make room for `memory_reserve` when `total() <= max_context_tokens`.
 - `group` makes alternatives: a chapter's summary, else its pieces.
-- With `max_context_tokens == 0` only the unconditional parts and `{{summary}}` are sent.
-- Unconditional extras with `place="memory"` go to the slot whatever the window; under a short context they are
-  dropped by `drop_rank`.
+- Each chat can override provider & model (`chat_model_set`), and Settings exposes `chats_overview` to inspect any chat's
+  summaries inline (`t.settingsPanel`).
 
 ### 7.2 Author's notes (`services/notes.py`, `core/assembly.py`)
 

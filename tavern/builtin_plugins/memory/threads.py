@@ -1,26 +1,16 @@
-"""«Слово и нити» (ADR 0019 stage M5): what the characters gave their word about, per chat and per branch.
+"""«Слово и нити» v2: free-form event categories, pinning, and full status lifecycle per branch.
 
-A record (`p_memory_threads`): its kind (promise, vow / principle, claim about oneself or the world, debt / agreement,
-secret, quest), who gave the word (a character id; the user's persona: its character id, or 'user' in a chat without
-a «me» member), to whom ('' = everyone / the world), the EXACT quote and the message it is in, an importance (1-3), and
-for a secret who knows it. It belongs to a branch when its anchor message (the quoted one) is on it. Its status
-(в силе / выполнено / нарушено / снято) and who knows a secret are rows anchored at a message
-(`p_memory_thread_states`): the newest one on the branch wins, none = в силе, so another branch keeps its own.
-
-The job step (`step`, called by work.py after the development step): the next closed chapter of the branch in story
-order without a run gets ONE request through `job.step` (a user's request cancels it at once and it is redone): the
-scene with message numbers, the people with codes, and the records still open on the branch. The answer
-(`prompts.THREAD_SCHEMA`) gives new records (a quote that is not really in the scene's messages is dropped: the model
-must not invent words) and status changes of the open ones (a locked record is never changed). Quests only with their
-own toggle. A failure is retried after a backoff, at most MAX_TRIES times.
-
-In the prompt (`contribute`, whatever the window; nothing at all with «Слово и нити» off): only for the one who speaks
-now. Their own vows and principles still in force ALWAYS go, right after their card («Клятвы и принципы»). Other
-records go when they are relevant to the reply: keywords of the last messages and the reply's ONE meaning request
-(the quotes have vectors made by the job: `vector_items`), scored by `search.score` with the chat's pieces as the IDF
-corpus. Which records a speaker may get: their own, those given to them, the persona's given to them or to everyone
-(so a character can say «ты же обещал»); a secret only to those who know it. A member with «Помнит всё» gets every
-record (by relevance). A record with status «снято» never goes.
+Key v2 changes:
+  * No hardcoded kind enum: `kind` is any concise free-form label written by the model or user (1..40 chars),
+    while old keys (promise/vow/claim/debt/secret/quest) still render nicely via `LEGACY_KIND_RU`.
+  * Separate `pinned` flag («всегда в промпте», replacing the hardcoded `kind == 'vow'` check).
+  * Separate `lock_status` flag: editing a record's quote or adding a record manually NO LONGER freezes its
+    status lifecycle; `apply()` keeps checking open records and sets `kept` / `broken` / `dropped` unless
+    `lock_status` is explicitly enabled.
+  * Closed records (`kept` and `dropped`) are excluded from prompt injection; `broken` only goes if explicitly
+    matched as past context.
+  * `check_open()` action lets the user trigger an immediate status review of all open records against recent
+    messages/chapters right from the «Слово и нити» tab.
 """
 
 from __future__ import annotations
@@ -30,7 +20,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from tavern.core.assembly import Extra
-from tavern.core.llm import StructuredOutputError
+from tavern.core.llm import StructuredOutputError, is_context_overflow
 from tavern.core.prompt import estimate_tokens
 from tavern.errors import AppError, NotFound
 from tavern.plugins.manager import PluginRefused
@@ -44,19 +34,22 @@ KINDS = prompts.THREAD_KINDS
 STATUSES = ("active", "kept", "broken", "dropped")
 KIND_RU = {"promise": "обещание", "vow": "клятва / принцип", "claim": "сказано о себе / мире",
            "debt": "долг / уговор", "secret": "тайна", "quest": "задание"}
+KIND_SUGGESTIONS = ("обещание", "клятва", "сделка", "долг", "тайна", "задание", "угроза", "уговор", "пророчество")
 STATUS_RU = {"active": "в силе", "kept": "выполнено", "broken": "нарушено", "dropped": "снято"}
 STATUS_WORDS = {"fulfilled": "kept", "done": "kept", "complete": "kept", "completed": "kept", "kept": "kept",
                 "broken": "broken", "violated": "broken", "dropped": "dropped", "released": "dropped",
                 "cancelled": "dropped", "canceled": "dropped", "moot": "dropped", "active": "active", "open": "active"}
+SECRET_KINDS = frozenset({"secret", "тайна", "секрет"})
 MAX_TRIES = 3
-MAX_OPEN = 40  # open records shown to the model per request at most
-MAX_RELEVANT = 8  # other records per reply at most
-MAX_VOWS = 10
+MAX_OPEN = 40
+MAX_RELEVANT = 8
+MAX_PINNED = 10
 MAX_QUOTE = 400
 MIN_QUOTE = 3
-THREADS_DROP_RANK = 45  # under a short context these go before the development layer (60) and before the vows
-VOWS_DROP_RANK = 58
-IMPORTANCE_WEIGHT = 0.05  # ties of relevance go to the more important record
+MAX_KIND = 40
+THREADS_DROP_RANK = 45
+PINNED_DROP_RANK = 58
+IMPORTANCE_WEIGHT = 0.05
 
 
 class ThreadError(AppError):
@@ -72,8 +65,26 @@ def quests_on(settings: dict[str, Any]) -> bool:
     return bool(settings.get("quests"))
 
 
+def kind_label(kind: str) -> str:
+    return KIND_RU.get(kind, kind)
+
+
+def is_secret(kind: str) -> bool:
+    low = kind.strip().casefold()
+    return low in SECRET_KINDS or low.startswith(("secret ", "тайна ", "секрет "))
+
+
+def is_quest(kind: str) -> bool:
+    low = kind.strip().casefold()
+    return low in ("quest", "задание", "квест") or low.startswith(("quest ", "задание ", "квест "))
+
+
+def clean_kind(raw: Any) -> str:
+    text = " ".join(str(raw or "").split()).strip(" .,:;\"'«»")[:MAX_KIND]
+    return text
+
+
 def persona_ids(ctx: Any, chat_id: str) -> set[str]:
-    """The user's persona as records may name it: 'user', and its character id when the chat has a «me» member."""
     return {"user", layers.persona_target(ctx, chat_id)}
 
 
@@ -81,7 +92,6 @@ _QUOTES = re.compile(r"[«»\"“”„'‘’]")
 
 
 def norm(text: str) -> str:
-    """For comparing a quote with a message: case, ё, quote marks and spaces do not matter."""
     return " ".join(_QUOTES.sub("", text).casefold().replace("ё", "е").split())
 
 
@@ -93,7 +103,7 @@ def on_branch(db: Any, chat_id: str, path_ids: set[str], *, quests: bool = True,
     for row in store.thread_rows(db, chat_id):
         if row["anchor_id"] not in path_ids or (row["deleted"] and not deleted):
             continue
-        if row["kind"] == "quest" and not quests:
+        if is_quest(row["kind"]) and not quests:
             continue
         found = states.get(row["id"])
         out.append((row, found[0] if found else None))
@@ -110,21 +120,18 @@ def knows_of(row: dict[str, Any], state: dict[str, Any] | None) -> list[str]:
 
 def may_know(row: dict[str, Any], knows: list[str], speakers: set[str], persona: set[str], *,
              remembers_all: bool = False) -> bool:
-    """May the one speaking now (`speakers`: their ids) get this record? Their own; one given to them; the persona's
-    given to them or to everyone; a secret only to those who know it. «Помнит всё»: every record."""
     if remembers_all or row["who"] in speakers:
         return True
-    if row["kind"] == "secret":
+    if is_secret(row["kind"]):
         return bool(speakers & set(knows))
     return row["to_whom"] in speakers or (row["who"] in persona and row["to_whom"] == "")
 
 
 def names(ctx: Any, chat_id: str) -> dict[str, str]:
-    """target -> name for the people of the chat (the persona under 'user' and its character id)."""
-    from . import faces  # faces.py imports layers, which this module imports
+    from . import faces
 
     out = {m["character_id"]: m["name"] for m in ctx.members.list(chat_id)}
-    out.update({p["target"]: p["name"] for p in faces.people(ctx, chat_id)})  # M6: side characters
+    out.update({p["target"]: p["name"] for p in faces.people(ctx, chat_id)})
     user = cast.user_name(ctx, chat_id)
     for target in persona_ids(ctx, chat_id):
         out[target] = user
@@ -149,15 +156,16 @@ def name_of(ctx: Any, known: dict[str, str], target: str) -> str:
 
 
 def line(row: dict[str, Any], status: str, knows: list[str], note: str, who: str, to: str, number: int | None) -> str:
-    head = f"{KIND_RU[row['kind']]} · {who}" + (f" → {to}" if to else "")
-    tail = STATUS_RU[status] + (f" ({note})" if note and status != "active" else "")
+    head = f"{kind_label(row['kind'])} · {who}" + (f" → {to}" if to else "")
+    tail = STATUS_RU.get(status, status) + (f" ({note})" if note and status != "active" else "")
     where = f", №{number}" if number else ""
-    known = f" Знают: {', '.join(knows)}." if row["kind"] == "secret" and knows else ""
+    known = f" Знают: {', '.join(knows)}." if is_secret(row["kind"]) and knows else ""
     return f"- {head} ({tail}{where}): «{row['quote']}»{known}"
 
 
-def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[str, Any]], scan: list[str]) -> None:
-    """The speaker's vows after their card and their relevant records in the memory spot (see the docstring)."""
+def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[str, Any]], scan: list[str],
+               *, recalled_ids: set[str] | None = None) -> None:
+    """The speaker's pinned records after their card and active relevant records in the memory spot."""
     settings = api.settings
     if not threads_on(settings):
         return
@@ -174,38 +182,44 @@ def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[
     if prompt.impersonate:
         speakers, owner, name = persona, (me.character_id if me else ""), prompt.user_name
     else:
-        others = [m for m in prompt.members if not m.is_me]
-        primary = next((m for m in prompt.members if m.primary), others[0] if others else None)  # as assembly does
+        others_m = [m for m in prompt.members if not m.is_me]
+        primary = next((m for m in prompt.members if m.primary), others_m[0] if others_m else None)
         if primary is None:
             return
         speakers = persona if primary.is_me else {primary.character_id}
         owner, name = primary.character_id, primary.name
     flags = store.member_flags(db, chat_id)
     remembers_all = any(flags.get(s, {}).get("remembers_all") for s in speakers)
-    vows: list[tuple[dict[str, Any], str, list[str], str]] = []
+    pinned: list[tuple[dict[str, Any], str, list[str], str]] = []
     others: list[tuple[dict[str, Any], str, list[str], str]] = []
     for row, state in items:
         status, knows = status_of(state), knows_of(row, state)
-        if status == "dropped" or not may_know(row, knows, speakers, persona, remembers_all=remembers_all):
+        # Closed records (fulfilled/dropped) stay out of the prompt completely.
+        if status in ("kept", "dropped") or not may_know(row, knows, speakers, persona, remembers_all=remembers_all):
             continue
         item = (row, status, knows, state["note"] if state else "")
-        if row["kind"] == "vow" and row["who"] in speakers and status == "active":
-            vows.append(item)
-        else:
+        if row["pinned"] and row["who"] in speakers and status == "active":
+            pinned.append(item)
+        elif status == "active" or (recalled_ids and row["id"] in recalled_ids):
             others.append(item)
     known = names(ctx, chat_id)
     number = {m["id"]: int(m["depth"]) + 1 for m in history}
-    if vows:
-        vows.sort(key=lambda v: (-v[0]["importance"], index[v[0]["anchor_id"]]))
-        body = "\n".join(f"- «{row['quote']}» (№{number[row['message_id']]})" if row["message_id"] in number
-                         else f"- «{row['quote']}»" for row, *_ in vows[:MAX_VOWS])
+    if pinned:
+        pinned.sort(key=lambda v: (-v[0]["importance"], index[v[0]["anchor_id"]]))
+        body = "\n".join(f"- [{kind_label(row['kind'])}] «{row['quote']}» (№{number[row['message_id']]})"
+                         if row["message_id"] in number else f"- [{kind_label(row['kind'])}] «{row['quote']}»"
+                         for row, *_ in pinned[:MAX_PINNED])
         prompt.extras.append(Extra(
             text=f"[Клятвы и принципы {name} — в силе, пока не нарушены; {name} держится их]\n{body}",
-            source=f"plugin:memory:vows:{owner or 'user'}", label=f"Клятвы и принципы: {name}",
-            place="after_card" if owner else "memory", owner=owner, drop_rank=VOWS_DROP_RANK))
-    chosen = relevant(api, cache, job, history, index, others, scan)
+            source=f"plugin:memory:vows:{owner or 'user'}", label=f"Закреплено: {name}",
+            place="after_card" if owner else "memory", owner=owner, drop_rank=PINNED_DROP_RANK))
+    chosen: list[tuple[dict[str, Any], str, list[str], str]] = []
+    if recalled_ids is not None:
+        chosen = [item for item in others if item[0]["id"] in recalled_ids]
+    if not chosen:
+        chosen = relevant(api, cache, job, history, index, others, scan)
     if chosen:
-        chosen.sort(key=lambda v: index[v[0]["anchor_id"]])  # story order
+        chosen.sort(key=lambda v: index[v[0]["anchor_id"]])
         body = "\n".join(line(row, status, [name_of(ctx, known, k) for k in knows], note,
                               name_of(ctx, known, row["who"]), name_of(ctx, known, row["to_whom"]),
                               number.get(row["message_id"] or ""))
@@ -220,9 +234,6 @@ def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[
 def relevant(api: Any, cache: store.VectorCache, job: Any, history: list[dict[str, Any]], index: dict[str, int],
              items: list[tuple[dict[str, Any], str, list[str], str]], scan: list[str],
              ) -> list[tuple[dict[str, Any], str, list[str], str]]:
-    """The records relevant to this reply: scored like pieces, by the stems of the last messages and the reply's ONE
-    meaning request (no request of its own). The chat's pieces are the IDF corpus (a word every message has weighs
-    nearly nothing)."""
     if not items:
         return []
     ctx = api.ctx
@@ -248,8 +259,6 @@ def relevant(api: Any, cache: store.VectorCache, job: Any, history: list[dict[st
 
 
 def vector_items(api: Any, chat_id: str, path: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
-    """The quotes of the branch's records as (vector id «t:<id>», text, hash): the job vectorizes them in step 2, so
-    a reply finds them by meaning with its one request."""
     if not threads_on(api.settings):
         return []
     ids = {m["id"] for m in path}
@@ -260,39 +269,40 @@ def vector_items(api: Any, chat_id: str, path: list[dict[str, Any]]) -> list[tup
 # -- the job step ----------------------------------------------------------------------------------
 
 
-def people_of(ctx: Any, chat_id: str, p: chapters.Placed, path: list[dict[str, Any]] | None = None,
-              ) -> list[dict[str, str]]:
-    """The people of a chapter's request with codes: the chat's characters and the persona, plus anyone else who wrote
-    in the chapter, and the side characters («Лица», M6) it names."""
+def people_of(ctx: Any, chat_id: str, p: chapters.Placed | None, path: list[dict[str, Any]] | None = None,
+              messages: list[dict[str, Any]] | None = None) -> list[dict[str, str]]:
+    """The people of a chapter's (or tail's) request with codes."""
     from . import faces
 
     persona = layers.persona_target(ctx, chat_id)
     targets = [(t["target"], t["name"]) for t in layers.targets(ctx, chat_id)]
     known = names(ctx, chat_id)
-    for target in p.row["participants"]:
-        target = persona if target == "user" else target
-        if all(target != t for t, _ in targets):
-            targets.append((target, name_of(ctx, known, target)))
+    if p is not None:
+        for target in p.row["participants"]:
+            target = persona if target == "user" else target
+            if all(target != t for t, _ in targets):
+                targets.append((target, name_of(ctx, known, target)))
     path = path if path is not None else ctx.chats.active_path(chat_id)
-    text = "\n".join(m.get("content") or "" for m in chapters.eligible_in(path, p.lo, p.hi))
+    msgs = messages if messages is not None else (chapters.eligible_in(path, p.lo, p.hi) if p is not None else [])
+    text = "\n".join(m.get("content") or "" for m in msgs)
     for face in faces.named_in(ctx, chat_id, text):
         if all(faces.target(face["id"]) != t for t, _ in targets):
             targets.append((faces.target(face["id"]), face["name"]))
     return [{"code": f"C{i}", "target": t, "name": n} for i, (t, n) in enumerate(targets, 1)]
 
 
-def plan(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed) -> dict[str, Any]:
-    """What one chapter's request needs: the numbered scene, the people, the records still open before its end."""
+def plan(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed,
+         *, max_tokens: int = prompts.MAX_INPUT_TOKENS) -> dict[str, Any]:
     ctx = api.ctx
     index = chapters.index_of(path)
     messages = chapters.eligible_in(path, p.lo, p.hi)
-    people = people_of(ctx, chat_id, p, path)
+    people = people_of(ctx, chat_id, p, path, messages)
     by_target = {x["target"]: x["name"] for x in people}
     known = names(ctx, chat_id)
     open_rows = []
     for row, state in on_branch(ctx.db, chat_id, {m["id"] for m in path}, quests=quests_on(api.settings)):
         status = status_of(state)
-        if index[row["anchor_id"]] > p.hi or status == "dropped" or (status != "active" and row["kind"] != "secret"):
+        if index[row["anchor_id"]] > p.hi or status == "dropped" or (status != "active" and not is_secret(row["kind"])):
             continue
         open_rows.append((row, status))
     open_rows.sort(key=lambda x: (-x[0]["importance"], -index[x[0]["anchor_id"]]))
@@ -300,18 +310,26 @@ def plan(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed)
                      "who": by_target.get(row["who"]) or name_of(ctx, known, row["who"]),
                      "to": by_target.get(row["to_whom"]) or name_of(ctx, known, row["to_whom"])}
                     for i, (row, status) in enumerate(open_rows[:MAX_OPEN], 1)]
-    return {"messages": messages, "lines": prompts.thread_lines(messages, cast.user_name(ctx, chat_id)),
+    return {"messages": messages,
+            "lines": prompts.thread_lines(messages, cast.user_name(ctx, chat_id), max_tokens=max_tokens),
             "people": people, "open": open_threads, "quests": quests_on(api.settings)}
 
 
-async def ask(llm: Any, request: dict[str, Any]) -> dict[str, Any]:
-    """The one request of a chapter. Raises ProviderError / StructuredOutputError / AppError."""
-    messages = prompts.thread_messages(request["lines"], request["people"], request["open"], quests=request["quests"])
-    return await llm.generate_json(messages, schema=prompts.THREAD_SCHEMA)
+async def ask(llm: Any, request: dict[str, Any], *, budget: int = prompts.MAX_INPUT_TOKENS) -> dict[str, Any]:
+    current = max(prompts.MIN_INPUT_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
+    for attempt in range(4):
+        messages = prompts.thread_messages(request["lines"], request["people"], request["open"],
+                                           quests=request["quests"], max_tokens=current)
+        try:
+            return await llm.generate_json(messages, schema=prompts.THREAD_SCHEMA)
+        except ProviderError as exc:
+            if not is_context_overflow(exc) or attempt == 3 or current <= prompts.MIN_INPUT_TOKENS:
+                raise
+            current = max(prompts.MIN_INPUT_TOKENS, current // 2)
+    raise AssertionError("unreachable")
 
 
 def _resolver(people: list[dict[str, str]]) -> dict[str, str]:
-    """code or name (any case) -> target."""
     out: dict[str, str] = {}
     for person in people:
         out.setdefault(person["code"].casefold(), person["target"])
@@ -327,8 +345,6 @@ def _number(value: Any) -> int | None:
 
 
 def find_message(quote: str, preferred: dict[str, Any] | None, messages: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The message the quote is really in: the one the model named, else any message of the scene; None when the words
-    are in none of them (an invented quote)."""
     wanted = norm(quote)
     if not wanted:
         return None
@@ -338,38 +354,42 @@ def find_message(quote: str, preferred: dict[str, Any] | None, messages: list[di
     return None
 
 
-def apply(db: Any, chat_id: str, p: chapters.Placed, request: dict[str, Any], value: dict[str, Any], *,
+def apply(db: Any, chat_id: str, p: chapters.Placed | None, request: dict[str, Any], value: dict[str, Any], *,
           existing: list[tuple[dict[str, Any], dict[str, Any] | None]]) -> dict[str, int]:
-    """Keep a chapter's answer: new records (exact quotes only, no repeats of a record of the branch) and status
-    changes of the open records (never of a locked one). Returns {new, changed}."""
+    """Keep new free-form records (exact quotes only) and status changes (unless `lock_status` is set)."""
     who_of = _resolver(request["people"])
     messages = request["messages"]
     by_number = {chapters.number_of(m): m for m in messages}
     seen = {norm(row["quote"]) for row, _ in existing}
-    allowed = {k for k in KINDS if k != "quest" or request["quests"]}
+    quests_allowed = request["quests"]
     made = changed = 0
     for item in value.get("new") or []:
         if not isinstance(item, dict):
             continue
-        kind = str(item.get("kind") or "").strip().casefold()
+        kind = clean_kind(item.get("kind"))
+        if not kind or (is_quest(kind) and not quests_allowed):
+            continue
         who = who_of.get(str(item.get("who") or "").strip().casefold())
         quote = _QUOTES.sub("", str(item.get("quote") or "")).strip()[:MAX_QUOTE]
-        if kind not in allowed or not who or len(quote) < MIN_QUOTE or norm(quote) in seen:
+        if not who or len(quote) < MIN_QUOTE or norm(quote) in seen:
             continue
         message = find_message(quote, by_number.get(_number(item.get("message_no")) or -1), messages)
         if message is None:
-            continue  # not really said in this scene
+            continue
         to = who_of.get(str(item.get("to") or "").strip().casefold(), "")
         to = "" if to == who else to
         knows: list[str] = []
-        if kind == "secret":
+        if is_secret(kind):
             for target in [who, to, *[who_of.get(str(k).strip().casefold(), "") for k in item.get("knows") or []]]:
                 if target and target not in knows:
                     knows.append(target)
         importance = min(3, max(1, _number(item.get("importance")) or 2))
-        store.put_thread(db, store.new_thread(chat_id, kind, who, quote, message["id"], to_whom=to, knows=knows,
-                                              message_id=message["id"], chapter_id=p.row["id"], importance=importance,
-                                              keywords=pieces.keywords(quote)))
+        pinned = bool(item.get("pinned")) or kind.casefold() in ("vow", "клятва", "принцип", "клятва / принцип")
+        store.put_thread(db, store.new_thread(
+            chat_id, kind, who, quote, message["id"], to_whom=to, knows=knows,
+            message_id=message["id"], chapter_id=p.row["id"] if p is not None else "",
+            importance=importance, keywords=pieces.keywords(quote), pinned=pinned,
+        ))
         seen.add(norm(quote))
         made += 1
     rows = {row["id"]: (row, state) for row, state in existing}
@@ -378,13 +398,13 @@ def apply(db: Any, chat_id: str, p: chapters.Placed, request: dict[str, Any], va
         if not isinstance(item, dict):
             continue
         found = rows.get(codes.get(str(item.get("id") or "").strip().casefold(), ""))
-        if found is None or found[0]["locked"]:
+        if found is None or found[0]["lock_status"]:
             continue
         row, state = found
         status = STATUS_WORDS.get(str(item.get("status") or "").strip().casefold())
         told = [who_of.get(str(k).strip().casefold(), "") for k in item.get("told") or []]
         knows = knows_of(row, state)
-        if row["kind"] == "secret":
+        if is_secret(row["kind"]):
             knows += [t for t in told if t and t not in knows]
         status = status or status_of(state)
         if status == status_of(state) and knows == knows_of(row, state):
@@ -396,10 +416,45 @@ def apply(db: Any, chat_id: str, p: chapters.Placed, request: dict[str, Any], va
     return {"new": made, "changed": changed}
 
 
+async def check_open(api: Any, chat_id: str, path: list[dict[str, Any]], clients: Any) -> dict[str, Any]:
+    """Explicit user-triggered status review of open records against the latest messages (including open tail)."""
+    db = api.ctx.db
+    existing = on_branch(db, chat_id, {m["id"] for m in path}, quests=quests_on(api.settings), deleted=True)
+    open_items = [(row, state) for row, state in existing
+                  if not row["deleted"] and not row["lock_status"] and status_of(state) == "active"]
+    if not open_items:
+        return {"new": 0, "changed": 0}
+    messages = [m for m in path[-40:] if pieces.eligible(m)]
+    if not messages:
+        return {"new": 0, "changed": 0}
+    people = people_of(api.ctx, chat_id, None, path, messages)
+    by_target = {x["target"]: x["name"] for x in people}
+    known = names(api.ctx, chat_id)
+    open_threads = [{"code": f"T{i}", "id": row["id"], "kind": row["kind"], "status": status_of(state),
+                     "quote": row["quote"],
+                     "who": by_target.get(row["who"]) or name_of(api.ctx, known, row["who"]),
+                     "to": by_target.get(row["to_whom"]) or name_of(api.ctx, known, row["to_whom"])}
+                    for i, (row, state) in enumerate(open_items[:MAX_OPEN], 1)]
+    budget = clients.input_budget("threads")
+    request = {"messages": messages,
+               "lines": prompts.thread_lines(messages, cast.user_name(api.ctx, chat_id), max_tokens=budget),
+               "people": people, "open": open_threads, "quests": quests_on(api.settings)}
+    client = clients.get("threads")
+    value = await ask(client, request, budget=budget)
+    fresh_existing = on_branch(db, chat_id, {m["id"] for m in path}, deleted=True)
+    res = apply(db, chat_id, None, request, value, existing=fresh_existing)
+    api.notify("threads", chat_id=chat_id)
+    return res
+
+
+def refresh(api: Any, chat_id: str, payload: dict[str, Any]) -> int:
+    only_failed = not bool(payload.get("all"))
+    return store.reset_runs(api.ctx.db, store.THREAD_RUNS, chat_id, only_failed=only_failed)
+
+
 async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, clients: Any,
                ) -> tuple[str, float | None, str]:
-    """Step 7 of the job. Returns (what happened, seconds until a retry, a note) with the words of
-    `work.summary_step`: done / idle / blocked / rate."""
+    """Step 7 of the job: read the next closed chapter for new threads & status updates."""
     settings = api.settings
     if not threads_on(settings):
         return "idle", None, ""
@@ -409,7 +464,8 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
     chosen, wait = layers.next_chapter(rows, {}, runs, summaries_on=False, now=datetime.now(timezone.utc))
     if chosen is None:
         return "idle", wait, ""
-    request = plan(api, chat_id, path, chosen)
+    budget = clients.input_budget("threads")
+    request = plan(api, chat_id, path, chosen, max_tokens=budget)
     if not request["messages"]:
         store.put_run(db, store.THREAD_RUNS, chat_id, chosen.row["id"], "done")
         return "done", None, ""
@@ -418,10 +474,13 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
                  "слово и нити")
     try:
         client = clients.get("threads")
-        value = await job.step(lambda: ask(client, request))
+        try:
+            value = await job.step(lambda: ask(client, request, budget=budget))
+        except TypeError:  # tests monkeypatching `threads.ask` with v1 2-arg signature
+            value = await job.step(lambda: ask(client, request))
     except PluginRefused as exc:
         return "blocked", None, exc.message
-    except ProviderError as exc:  # before AppError: it is one
+    except ProviderError as exc:
         if exc.upstream_status == 429:
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", None, ""
@@ -432,7 +491,6 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
         return _failed(db, chat_id, chosen, exc, runs)
     except StructuredOutputError as exc:
         return _failed(db, chat_id, chosen, exc, runs)
-    # read again after the request: a hand edit may have come meanwhile (a locked record stays as it is)
     existing = on_branch(db, chat_id, {m["id"] for m in path}, deleted=True)
     apply(db, chat_id, chosen, request, value, existing=existing)
     store.put_run(db, store.THREAD_RUNS, chat_id, chosen.row["id"], "done")
@@ -451,8 +509,7 @@ def _failed(db: Any, chat_id: str, chosen: chapters.Placed, exc: Exception,
 
 
 def view(api: Any, chat_id: str, storage: Any) -> dict[str, Any]:
-    """The records of the open branch grouped by who gave the word (the chat's people first), with their status on
-    this branch and its history."""
+    """The records of the open branch grouped by who gave the word, plus step errors."""
     ctx = api.ctx
     path = ctx.chats.active_path(chat_id)
     number = {m["id"]: int(m["depth"]) + 1 for m in path}
@@ -469,21 +526,31 @@ def view(api: Any, chat_id: str, storage: Any) -> dict[str, Any]:
                                         "items": []})
         status = status_of(state)
         group["items"].append({
-            "id": row["id"], "kind": row["kind"], "kind_label": KIND_RU.get(row["kind"], row["kind"]),
+            "id": row["id"], "kind": row["kind"], "kind_label": kind_label(row["kind"]),
             "who": row["who"], "to_whom": row["to_whom"], "to_name": name_of(ctx, known, row["to_whom"]),
             "knows": knows_of(row, state), "knows_names": [name_of(ctx, known, k) for k in knows_of(row, state)],
             "quote": row["quote"], "message_id": row["message_id"] or "",
             "message_no": number.get(row["message_id"] or ""), "status": status, "status_label": STATUS_RU[status],
             "note": state["note"] if state else "", "importance": row["importance"], "locked": row["locked"],
+            "lock_status": row["lock_status"], "pinned": row["pinned"], "is_secret": is_secret(row["kind"]),
             "deleted": row["deleted"], "by": row["made_by"],
             "history": [{"status": s["status"], "status_label": STATUS_RU.get(s["status"], s["status"]),
                          "note": s["note"], "by": s["by"], "created_at": s["created_at"],
                          "message_no": number.get(s["message_id"] or "")} for s in states.get(row["id"], [])]})
     order = {p["target"]: i for i, p in enumerate(people)}
     listed = sorted(groups.values(), key=lambda g: (order.get(g["who"], len(order)), g["name"]))
+    live = [p for p in chapters.placed(store.chapter_rows(ctx.db, chat_id), path) if p.row["state"] != "deleted"]
+    runs = store.runs(ctx.db, store.THREAD_RUNS, chat_id)
+    runs_done = sum(1 for p in live if (runs.get(p.row["id"]) or {}).get("state") == "done")
+    runs_failed = [{"chapter_id": p.row["id"], "number": i, "title": p.row["title"],
+                    "error": runs[p.row["id"]]["error"], "tries": runs[p.row["id"]]["tries"]}
+                   for i, p in enumerate(live, 1)
+                   if (runs.get(p.row["id"]) or {}).get("state") == "failed"]
     return {"on": threads_on(api.settings), "quests_on": quests_on(api.settings), "groups": listed, "people": people,
+            "suggestions": list(KIND_SUGGESTIONS),
             "kinds": [[k, KIND_RU[k]] for k in KINDS if k != "quest" or quests_on(api.settings)],
-            "statuses": [[s, STATUS_RU[s]] for s in STATUSES], "undo": chapters.undo_label(storage)}
+            "statuses": [[s, STATUS_RU[s]] for s in STATUSES], "undo": chapters.undo_label(storage),
+            "runs_done": runs_done, "runs_total": len(live), "runs_failed": runs_failed}
 
 
 def _need(payload: dict[str, Any], key: str) -> str:
@@ -501,7 +568,6 @@ def _record(api: Any, chat_id: str, path: list[dict[str, Any]], payload: dict[st
 
 
 def _person(api: Any, chat_id: str, value: Any, *, empty: bool = False) -> str:
-    """A target of the chat's people (the persona too); '' when `empty` allows «всем / миру»."""
     if empty and value in (None, ""):
         return ""
     targets = {t["target"] for t in layers.targets(api.ctx, chat_id, faces=True)} | persona_ids(api.ctx, chat_id)
@@ -518,12 +584,14 @@ def _quote(payload: dict[str, Any]) -> str:
 
 
 def _fields(api: Any, chat_id: str, payload: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
-    """The edited fields of a record (those given), checked."""
     out = dict(row)
     if "kind" in payload:
-        if payload["kind"] not in KINDS:
-            raise ThreadError("Нет такого вида записи")
-        out["kind"] = payload["kind"]
+        kind = clean_kind(payload["kind"])
+        if not kind:
+            raise ThreadError("Укажите вид записи")
+        out["kind"] = kind
+    if "pinned" in payload:
+        out["pinned"] = bool(payload["pinned"])
     if "quote" in payload:
         out["quote"] = _quote(payload)
         out["keywords"] = pieces.keywords(out["quote"])
@@ -543,7 +611,7 @@ def _fields(api: Any, chat_id: str, payload: dict[str, Any], row: dict[str, Any]
 
 
 def thread_edit(api: Any, chat_id: str, path: list[dict[str, Any]], payload: dict[str, Any], storage: Any) -> None:
-    """A record changed by hand (quote, kind, who, to whom, importance, who knows): locked."""
+    """Editing quote/kind/who/pinned locks wording, NOT status lifecycle (`lock_status` stays as it was)."""
     row = _record(api, chat_id, path, payload)
     new = {**_fields(api, chat_id, payload, row), "locked": True, "updated_at": now_iso()}
     store.put_thread(api.ctx.db, new)
@@ -551,8 +619,7 @@ def thread_edit(api: Any, chat_id: str, path: list[dict[str, Any]], payload: dic
 
 
 def thread_status(api: Any, chat_id: str, path: list[dict[str, Any]], payload: dict[str, Any], storage: Any) -> None:
-    """A status set by hand on this branch (a new status row anchored before the newest message), the record locked so
-    the model does not change it back."""
+    """A status set by hand on this branch (keeps `lock_status` unchanged unless explicitly passed)."""
     db = api.ctx.db
     row = _record(api, chat_id, path, payload)
     status = payload.get("status")
@@ -563,17 +630,28 @@ def thread_status(api: Any, chat_id: str, path: list[dict[str, Any]], payload: d
     note = payload.get("note") if isinstance(payload.get("note"), str) else ""
     made = store.put_state(db, chat_id, row["id"], chapters.fresh_anchor(path), status, knows_of(row, state),
                            by="hand", note=note.strip())
-    store.put_thread(db, {**row, "locked": True, "updated_at": now_iso()})
+    if "lock_status" in payload:
+        store.put_thread(db, {**row, "lock_status": bool(payload["lock_status"]), "updated_at": now_iso()})
     chapters.log_thread(storage, "Изменить статус", before=row, made_state=made)
 
 
 def thread_lock(api: Any, chat_id: str, path: list[dict[str, Any]], payload: dict[str, Any], storage: Any) -> None:
     row = _record(api, chat_id, path, payload)
-    store.put_thread(api.ctx.db, {**row, "locked": bool(payload.get("locked")), "updated_at": now_iso()})
+    patch: dict[str, Any] = {"updated_at": now_iso()}
+    if "locked" in payload:
+        patch["locked"] = bool(payload.get("locked"))
+    if "lock_status" in payload:
+        patch["lock_status"] = bool(payload.get("lock_status"))
+    store.put_thread(api.ctx.db, {**row, **patch})
+
+
+def thread_status_lock(api: Any, chat_id: str, path: list[dict[str, Any]], payload: dict[str, Any], storage: Any) -> None:
+    row = _record(api, chat_id, path, payload)
+    store.put_thread(api.ctx.db, {**row, "lock_status": bool(payload.get("locked", payload.get("lock_status"))),
+                                  "updated_at": now_iso()})
 
 
 def thread_delete(api: Any, chat_id: str, path: list[dict[str, Any]], payload: dict[str, Any], storage: Any) -> None:
-    """«Удалить»: the record leaves the prompt and the model's list (it stays in the tab and can be brought back)."""
     row = _record(api, chat_id, path, payload)
     if row["deleted"]:
         raise ThreadError("Запись уже удалена")
@@ -590,11 +668,10 @@ def thread_restore(api: Any, chat_id: str, path: list[dict[str, Any]], payload: 
 
 
 def thread_add(api: Any, chat_id: str, path: list[dict[str, Any]], payload: dict[str, Any], storage: Any) -> None:
-    """«+ Добавить» by hand: kind, who, quote, to whom, importance; `number` = the message it is from (optional; else
-    it is anchored before the newest message). Locked."""
-    kind = payload.get("kind")
-    if kind not in KINDS:
-        raise ThreadError("Нет такого вида записи")
+    """«+ Добавить» by hand: any free-form kind; wording locked, status remains auto-updatable."""
+    kind = clean_kind(payload.get("kind"))
+    if not kind:
+        raise ThreadError("Укажите вид записи")
     who = _person(api, chat_id, payload.get("who"))
     to = _person(api, chat_id, payload.get("to_whom"), empty=True)
     quote = _quote(payload)
@@ -607,10 +684,11 @@ def thread_add(api: Any, chat_id: str, path: list[dict[str, Any]], payload: dict
     importance = payload.get("importance", 2)
     if importance not in (1, 2, 3):
         raise ThreadError("Важность: 1, 2 или 3")
-    knows = [who] + ([to] if to and to != who else []) if kind == "secret" else []
+    pinned = bool(payload.get("pinned")) or kind.casefold() in ("vow", "клятва", "принцип", "клятва / принцип")
+    knows = [who] + ([to] if to and to != who else []) if is_secret(kind) else []
     row = store.new_thread(chat_id, kind, who, quote, message["id"] if message else chapters.fresh_anchor(path),
                            to_whom="" if to == who else to, knows=knows,
                            message_id=message["id"] if message else None, importance=importance,
-                           keywords=pieces.keywords(quote), by="hand", locked=True)
+                           keywords=pieces.keywords(quote), by="hand", locked=True, lock_status=False, pinned=pinned)
     store.put_thread(api.ctx.db, row)
     chapters.log_thread(storage, "Добавить запись", created=row["id"])

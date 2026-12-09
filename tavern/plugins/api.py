@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 from tavern.core.budget import RunBudget
 from tavern.core.generation import Generator
 from tavern.core.llm import LLMClient
-from tavern.errors import Conflict, NotFound
+from tavern.errors import AppError, Conflict, NotFound
 from tavern.plugins.manifest import PluginError, secret_name, with_defaults
 
 if TYPE_CHECKING:
@@ -153,7 +153,8 @@ class PluginAPI:
 
     def llm(self, *, connection_id: str = "", model: str = "", chat_id: str | None = None,
             budget: RunBudget | None = None, background: bool = False,
-            on_wait: Callable[[bool], None] | None = None) -> LLMClient:
+            on_wait: Callable[[bool], None] | None = None,
+            defaults: dict[str, Any] | None = None) -> LLMClient:
         """A model client on the given connection (default: the chat's, else the active one).
 
         `background=True` for a job's unattended requests (ADR 0019 point H): «спрашивать каждый раз» asks once for
@@ -163,11 +164,40 @@ class PluginAPI:
         connection = self._connection(connection_id, chat_id)
         from tavern.services import spending  # services import the context module
 
+        params = dict(connection.get("params") or {})
+        merged: dict[str, Any] = {}
+        for key in ("extra_body", "safety_off", "use_sysprompt"):
+            if key in params:
+                merged[key] = params[key]
+        if defaults:
+            merged.update(defaults)
         return LLMClient(
             self.ctx.providers.create(connection), model=model or connection.get("model", ""),
-            budget=budget or RunBudget(max_steps=0),
+            budget=budget or RunBudget(max_steps=0), defaults=merged,
             meter=spending.meter(self.ctx, connection, chat_id=chat_id, purpose=f"plugin:{self.id}"),
             gate=self._manager.gate_for(self.id, chat_id=chat_id, background=background, on_wait=on_wait))
+
+    def connection_info(self, connection_id: str = "", model: str = "", chat_id: str | None = None) -> dict[str, Any]:
+        """Connection limits and learned token ratio for the given connection / model (or empty when none)."""
+        from tavern.core import tokens
+
+        try:
+            connection = self._connection(connection_id, chat_id)
+        except AppError:
+            return {"id": "", "name": "", "kind": "", "model": "", "max_context_tokens": 0, "max_tokens": 0,
+                    "token_ratio": 1.0}
+        chosen_model = (model or connection.get("model") or "").strip()
+        params = connection.get("params") or {}
+        ratio = tokens.ratio(self.ctx.settings.get(tokens.RATIO_KEY), connection["id"], chosen_model)
+        return {
+            "id": connection["id"],
+            "name": connection.get("name") or "",
+            "kind": connection.get("kind") or "",
+            "model": chosen_model,
+            "max_context_tokens": int(params.get("max_context_tokens") or 0),
+            "max_tokens": int(params.get("max_tokens") or 0),
+            "token_ratio": ratio,
+        }
 
     def add_message(self, chat_id: str, text: str, *, role: str = "system", name: str = "",
                     hidden: bool = False, to_model: bool = True, extra: dict[str, Any] | None = None,
@@ -180,15 +210,23 @@ class PluginAPI:
             hidden=hidden, exclude_from_prompt=not to_model, owner=self.id, extra=extra)
 
     def _connection(self, connection_id: str, chat_id: str | None) -> dict[str, Any]:
+        explicit = bool(connection_id)
+        chat: dict[str, Any] | None = None
         if not connection_id and chat_id:
-            connection_id = self.ctx.chats.get_chat(chat_id)["meta"].get("connection_id") or ""
+            chat = self.ctx.chats.get_chat(chat_id)
+            connection_id = chat["meta"].get("connection_id") or ""
         connection_id = connection_id or self.ctx.settings.get("active_connection") or ""
         if not connection_id:
             raise Conflict("Нет подключения к модели. Добавьте его в настройках.", code="no_connection")
         try:
-            return self.ctx.connections.get(connection_id)
+            connection = self.ctx.connections.get(connection_id)
         except NotFound:
             raise Conflict("Подключение не найдено", code="no_connection") from None
+        if not explicit and chat is not None:
+            own = (chat["meta"].get("models") or {}).get(connection["id"]) if isinstance(chat["meta"].get("models"), dict) else None
+            if isinstance(own, str) and own.strip():
+                return {**connection, "model": own.strip()}
+        return connection
 
     @staticmethod
     def _name(name: str) -> str:

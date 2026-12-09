@@ -1,0 +1,222 @@
+"""Integration tests for Memory++ v2: lorebook budget clamp, always-on index + active recall,
+last_inject diagnostics, mentioned members in layers, free-form threads lifecycle, faces exclusion fix,
+per-chat model overrides, Settings summary overview, and export/import preservation."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+from tests.integration.test_memory_chapters import chapter_chat, rerun, view
+from tests.integration.test_memory_layers import layers_answer
+from tests.integration.test_memory_plugin import boot, idle, memory_module, say, send, state_of, switch
+from tests.integration.test_memory_summaries import STORY, answer, models_on, plugin_module
+from tests.integration.test_memory_threads import item, rows, threads_answer
+
+
+async def test_200k_window_with_heavy_lorebooks_keeps_full_history(client, ctx, fake_llm):
+    setup = await boot(client, ctx, window=200_000)
+    chat_id = setup["chat"]["id"]
+    book = (await client.post("/api/lorebooks", json={"name": "Большой лор"})).json()["id"]
+    # Always-active big lore entries + preset huge lore_pct=80% should still clamp and keep history
+    for i in range(6):
+        await client.post(f"/api/lorebooks/{book}/blocks", json={
+            "title": f"Энциклопедия {i}",
+            "content": f"Лор текст {i} " + ("описание мира " * 120),
+            "mode": "constant",
+        })
+    await client.put("/api/lorebook-uses", json={"scope": "chat", "target": chat_id, "lorebook_ids": [book]})
+    for i in range(18):
+        say(ctx, chat_id, "user" if i % 2 == 0 else "assistant", f"История шага {i}: важное событие.")
+    events = await send(client, ctx, chat_id, "продолжаем")
+    assert events[-1]["type"] == "done"
+    prompt = json.dumps(fake_llm.requests[-1]["messages"], ensure_ascii=False)
+    for i in range(18):
+        assert f"История шага {i}" in prompt
+
+
+async def test_always_on_index_active_recall_and_last_inject_diagnostics(client, ctx, fake_llm):
+    setup, chat_id, ids = await chapter_chat(client, ctx, fake_llm, 20, {12: "*** Глава"}, run=False, window=150_000)
+    await models_on(client, summaries=True, recall=True)
+    # Summary creation during idle
+    fake_llm.queue(json.dumps({
+        "title": "Сделка у пристани",
+        "gist": "Анна узнала код от сейфа: 4791.",
+        "summary": "Анна долго говорила с капитаном у пристани. Тот назвал точный код.",
+    }, ensure_ascii=False))
+    ctx.chats.set_content(ids[3], "Капитан прошептал: код от старого сейфа 4791, не забудь его.")
+    await switch(client, chat_id)
+    await idle(ctx, chat_id)
+    memory_module().WAKE_DELAY = 60
+
+    # Active recall JSON call (pulls verbatim messages 3..5) followed by chat completion reply
+    fake_llm.queue(
+        json.dumps({"chapters": [{"id": "C1", "mode": "messages", "from_no": 3, "to_no": 5}], "faces": [], "threads": []}),
+        "Код 4791, Анна!",
+    )
+    events = await send(client, ctx, chat_id, "Напомни, какой был код?")
+    assert events[-1]["type"] == "done"
+
+    chat_req_text = json.dumps(fake_llm.requests[-1]["messages"], ensure_ascii=False)
+    assert "[Оглавление истории" in chat_req_text
+    assert "4791" in chat_req_text
+    assert "[Углубление в память: Глава 1" in chat_req_text
+
+    st = await state_of(client, chat_id)
+    diag = st["last_inject"]
+    assert diag is not None
+    assert diag["recall_used"] is True
+    assert diag["recall_error"] == ""
+    assert diag["history_total"] >= 20 and diag["history_sent"] >= 20
+    sources = [m["source"] for m in diag["memory_entries"]]
+    assert "plugin:memory:index" in sources
+    assert any(s.startswith("plugin:memory:recall:msgs:") for s in sources)
+
+    # Recall failure never blocks chat generation
+    fake_llm.fail_next(500, "recall down")
+    events2 = await send(client, ctx, chat_id, "И что дальше?")
+    assert events2[-1]["type"] == "done"
+    diag2 = (await state_of(client, chat_id))["last_inject"]
+    assert diag2["recall_error"] != ""
+
+
+async def test_layers_include_mentioned_member_and_refresh_clears_failed_runs(client, ctx, fake_llm):
+    setup, chat_id, _ = await chapter_chat(client, ctx, fake_llm, 20, {12: "*** Глава"}, run=False)
+    ann, bob = setup["ann"], setup["bob"]
+    await client.put(f"/api/characters/{ann['id']}", json={"name": "Ann", "description": "Innkeeper"})
+    await client.put(f"/api/characters/{bob['id']}", json={"name": "Bob", "description": "Blacksmith"})
+    await client.post(f"/api/chats/{chat_id}/members", json={"character_id": ann["id"]})
+    await client.post(f"/api/chats/{chat_id}/members", json={"character_id": bob["id"]})
+    plugin_module("store").set_member(ctx.db, chat_id, "user", no_layer=True)
+    await models_on(client, summaries=True, development=True)
+
+    # Chapter mentions Bob even though Bob never authored a message; fail layer generation first, then refresh
+    fake_llm.queue(
+        answer("Таверна", "Анна передала кузнецу Bob мешок монет и попросила выковать ключ."),
+    )
+    fake_llm.fail_next(500, "bad input")
+    await switch(client, chat_id)
+    await idle(ctx, chat_id)
+
+    lv = await view(client, chat_id, "layers")
+    assert len(lv["runs_failed"]) == 1 and lv["runs_failed"][0]["error"]
+
+    fake_llm.queue(layers_answer(("Bob", "Bob получил монеты и готовит ключ.")))
+    await view(client, chat_id, "layers_refresh", all=False)
+    await idle(ctx, chat_id)
+    lv2 = await view(client, chat_id, "layers")
+    assert lv2["runs_failed"] == []
+    bob_layer = next(m for m in lv2["members"] if m["target"] == bob["id"])
+    assert bob_layer["text"] == "Bob получил монеты и готовит ключ."
+
+
+async def test_threads_freeform_pinned_separate_lock_status_and_threads_check(client, ctx, fake_llm):
+    setup, chat_id, ids = await chapter_chat(client, ctx, fake_llm, 20, {12: "*** Глава"}, run=False)
+    ann = setup["ann"]
+    await client.put(f"/api/characters/{ann['id']}", json={"name": "Ann", "description": "Innkeeper"})
+    await client.post(f"/api/chats/{chat_id}/members", json={"character_id": ann["id"]})
+    ctx.chats.set_content(ids[2], "Торговец сказал: я продам тебе карту за пятьдесят золотых.")
+    ctx.chats.set_content(ids[4], "Анна поклялась: я всегда защищаю путников.")
+    await models_on(client, threads=True, recall=False)
+
+    fake_llm.queue(threads_answer(new=[
+        {"kind": "сделка", "pinned": False, "who": "User", "to": "Ann",
+         "quote": "я продам тебе карту за пятьдесят золотых", "message_no": 3, "importance": 2, "knows": []},
+        {"kind": "принцип чести", "pinned": True, "who": "Ann", "to": "",
+         "quote": "я всегда защищаю путников", "message_no": 5, "importance": 3, "knows": []},
+    ]))
+    await switch(client, chat_id)
+    await idle(ctx, chat_id)
+
+    all_rows = rows(ctx, chat_id)
+    assert len(all_rows) == 2
+    deal = next(r for r in all_rows if r["kind"] == "сделка")
+    vow = next(r for r in all_rows if r["kind"] == "принцип чести")
+
+    # Hand-editing wording locks wording ONLY (`locked=1`), NOT `lock_status`
+    await view(client, chat_id, "thread_edit", thread_id=deal["id"], quote="я продам тебе карту за пятьдесят золотых!")
+    tv = await view(client, chat_id, "threads")
+    deal_item = item(tv, "я продам тебе карту за пятьдесят золотых!")
+    assert deal_item["locked"] is True and deal_item["lock_status"] is False
+
+    # `pinned=True` appears after Ann's card automatically
+    memory_module().WAKE_DELAY = 60
+    r = await client.post(f"/api/chats/{chat_id}/send", json={"text": "Привет, Анна"})
+    await asyncio.wait([ctx.runs.get(r.json()["run_id"]).task], timeout=10)
+    prompt = json.dumps(fake_llm.requests[-1]["messages"], ensure_ascii=False)
+    assert "я всегда защищаю путников" in prompt
+
+    # Manual `threads_check` still updates status on hand-edited thread because `lock_status=False`
+    say(ctx, chat_id, "user", "Вот пятьдесят золотых, сделка выполнена, забираю карту.")
+    fake_llm.queue(threads_answer(changes=[{"id": "T1", "status": "kept", "note": "золото отдано"}]))
+    checked = await view(client, chat_id, "threads_check")
+    assert checked["checked"]["changed"] >= 1
+    assert item(checked, "я продам тебе карту за пятьдесят золотых!")["status"] == "kept"
+
+    # Closed `kept` thread leaves the prompt
+    r2 = await client.post(f"/api/chats/{chat_id}/send", json={"text": "вспомним золотых карта"})
+    await asyncio.wait([ctx.runs.get(r2.json()["run_id"]).task], timeout=10)
+    saw2 = (await client.get(f"/api/messages/{ctx.chats.get_chat(chat_id)['leaf_id']}/prompt")).json()
+    mem_only = " ".join(e["text"] for e in saw2["entries"] if str(e.get("source") or "").startswith("plugin:memory:"))
+    assert "пятьдесят золотых" not in mem_only
+
+
+async def test_faces_not_excluded_by_lorebook_titles_and_faces_refresh(client, ctx, fake_llm):
+    setup, chat_id, ids = await chapter_chat(client, ctx, fake_llm, 20, {12: "*** Глава"}, run=False)
+    ann = setup["ann"]
+    await client.post(f"/api/chats/{chat_id}/members", json={"character_id": ann["id"]})
+    # Make Ганс recur across >= 2 messages inside the closed chapter so recurs() triggers!
+    ctx.chats.set_content(ids[1], "Трактирщик Ганс протёр стойку.")
+    ctx.chats.set_content(ids[3], "Ганс налил две кружки эля.")
+    # Create a lorebook bubble named "Ганс" — must NOT block extracting side character "Ганс"!
+    book = (await client.post("/api/lorebooks", json={"name": "Город"})).json()["id"]
+    await client.post(f"/api/lorebooks/{book}/blocks", json={"title": "Ганс", "content": "Запись в лоре."})
+    await client.put("/api/lorebook-uses", json={"scope": "chat", "target": chat_id, "lorebook_ids": [book]})
+    await models_on(client, faces=True)
+
+    fake_llm.queue(json.dumps({"faces": [{"face": "", "name": "Ганс", "aliases": ["Трактирщик Ганс"],
+                                          "card": "Ганс держит старую таверну на краю площади."}]}, ensure_ascii=False))
+    await switch(client, chat_id)
+    await idle(ctx, chat_id)
+    fv = await view(client, chat_id, "faces")
+    assert [f["name"] for f in fv["faces"]] == ["Ганс"]
+
+
+async def test_per_chat_model_override_and_settings_chats_overview_and_export(client, ctx, fake_llm):
+    setup, chat_id, _ = await chapter_chat(client, ctx, fake_llm, 20, {12: "*** Глава"}, run=False)
+    c2 = (await client.post("/api/connections", json={"name": "Cheap", "base_url": "http://llm/v1", "model": "mini-v2"})).json()
+    await models_on(client, summaries=True, threads=True)
+
+    # Set custom provider + model for chat_id ONLY
+    res = await view(client, chat_id, "chat_model_set", connection_id=c2["id"], model="custom-mem-9")
+    assert res["connection_id"] == c2["id"] and res["model"] == "custom-mem-9"
+    assert res["resolved_connection_id"] == c2["id"] and res["resolved_model"] == "custom-mem-9"
+
+    fake_llm.queue(
+        json.dumps({"title": "Первая", "gist": "Короткая сводка.", "summary": STORY}, ensure_ascii=False),
+        threads_answer(new=[{"kind": "клятва", "pinned": True, "who": "User", "to": "",
+                             "quote": "Я заказываю эль номер 0", "message_no": 1, "importance": 3}]),
+    )
+    await switch(client, chat_id)
+    await idle(ctx, chat_id)
+
+    mem_reqs = [r for r in fake_llm.requests if r.get("model") == "custom-mem-9"]
+    assert len(mem_reqs) >= 1
+
+    overview = (await client.post("/api/plugins/memory/actions/chats_overview", json={})).json()["result"]["chats"]
+    entry = next(c for c in overview if c["chat_id"] == chat_id)
+    assert entry["enabled"] is True and entry["chapters"] == 1 and entry["summarized"] == 1
+    assert entry["threads"] == 1 and entry["memory_model_name"] == "custom-mem-9"
+
+    # Export / Import preserves gist + pinned + lock_status
+    chap_id = (await view(client, chat_id))["chapters"][0]["id"]
+    await view(client, chat_id, "edit", chapter_id=chap_id, gist="Исправленный индекс.")
+    exported = (await client.get(f"/api/chats/{chat_id}/export.jsonl")).text
+    assert "Исправленный индекс." in exported
+    imported = await client.post("/api/chats/import.jsonl", content=exported.encode())
+    assert imported.status_code == 201, imported.text
+    imported_id = imported.json()["chat"]["id"]
+    iv = await view(client, imported_id)
+    assert iv["chapters"][0]["gist"] == "Исправленный индекс."
+    tv = await view(client, imported_id, "threads")
+    assert item(tv, "Я заказываю эль номер 0")["pinned"] is True

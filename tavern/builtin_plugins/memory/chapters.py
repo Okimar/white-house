@@ -391,11 +391,13 @@ def accept(db: Database, storage: Any, chat_id: str, path: list[dict[str, Any]],
 
 
 def edit(db: Database, storage: Any, chat_id: str, path: list[dict[str, Any]], chapter_id: str, *,
-         title: str | None = None, whole: bool | None = None) -> dict[str, Any]:
+         title: str | None = None, gist: str | None = None, whole: bool | None = None) -> dict[str, Any]:
     this = _find(placed(store.chapter_rows(db, chat_id), path), chapter_id)
     changes: dict[str, Any] = {"updated_at": now_iso()}
     if title is not None:
         changes["title"] = title.strip()[:120]
+    if gist is not None:
+        changes["gist"] = " ".join(gist.split())[:240]
     if whole is not None:
         changes["whole"] = bool(whole)
     row = {**this.row, **changes}

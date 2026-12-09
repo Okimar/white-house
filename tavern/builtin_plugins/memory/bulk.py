@@ -1,18 +1,4 @@
-"""«Разобрать весь чат» (ADR 0019 stage M7): go through a whole old or imported chat in the background, and tell the PRICE
-first.
-
-The work itself is the chat's ordinary job (`work.py`: pieces, vectors, chapters, and with their switches summaries,
-the plot, development, threads, faces), which already goes chapter by chapter, gives way to the user at once and
-redoes the cut step. What «Разобрать весь чат» adds:
-  * `estimate`: how many requests, how many tokens and about how much money, from the chat's own messages and the
-    prices the app knows (services/spending.py `price_for`), BEFORE anything is spent. It is an estimate: the real
-    sum is shown next to it while the work goes (`state`).
-  * `start`: only with the user's «yes» (the page asks; the assistant asks too, the action has `confirm`). It switches
-    memory on in the chat, remembers the start, and wakes the job. A job that gave up on rate limits is woken again
-    later by the plugin (server.py) while this mark stays; a restart picks it up too.
-  * `state`: progress per step, the real spending since the start; the mark goes off by itself when nothing is left.
-Which steps run is decided by the settings as they are now (the estimate names them): a switch that is off costs nothing.
-"""
+"""«Разобрать весь чат» (bulk run): go through a whole old or imported chat in the background, telling the PRICE first."""
 
 from __future__ import annotations
 
@@ -23,12 +9,12 @@ from tavern.errors import AppError
 from tavern.services import embeddings, spending
 from tavern.util.ids import now_iso
 
-from . import chapters, faces, layers, pieces, store, threads
+from . import chapters, faces, layers, pieces, store, summaries, threads
 
 KEY = "bulk"  # plugin storage of the chat: {"on": bool, "started": iso, "estimate": {...}}
-OVERHEAD = {"summary": 450, "dev": 900, "threads": 1000, "faces": 900}  # prompt tokens a request adds to the text
-OUT = {"threads": 500, "faces": 350, "plot": 500}  # answer tokens of the steps that have no setting of their own
-PLOT_EVERY = 4  # the plot folds this many new summaries per request
+OVERHEAD = {"summary": 450, "dev": 900, "threads": 1000, "faces": 900}
+OUT = {"threads": 500, "faces": 350, "plot": 500}
+PLOT_EVERY = 4
 STEP_NAMES = {"summary": "пересказы глав", "plot": "«Сюжет до сих пор»", "dev": "развитие персонажей",
               "threads": "«Слово и нити»", "faces": "лица"}
 
@@ -42,13 +28,15 @@ def money_text(ctx: Any, dollars: float) -> str:
 
 
 def llm_target(api: Any, chat_id: str | None) -> tuple[str, str, dict[str, Any]]:
-    """(connection id, model, price) of «Модель для памяти»; ('', '', no price) when there is no connection."""
-    settings = api.settings
+    """(connection id, model, price) of the chat's or global memory model; ('', '', no price) when none."""
+    from . import work
+
+    conn_id, model_override = work.resolve_model_target(api, chat_id)
     try:
-        connection = api._connection(str(settings.get("memory_connection") or ""), chat_id)
+        connection = api._connection(conn_id, chat_id)
     except AppError:
         return "", "", {"in": None, "out": None, "source": ""}
-    model = str(settings.get("memory_model_name") or "").strip() or connection.get("model", "")
+    model = model_override or connection.get("model", "")
     return connection["id"], model, spending.price_for(api.ctx, connection["id"], model)
 
 
@@ -61,8 +49,7 @@ def embed_target(api: Any) -> tuple[str, dict[str, Any]]:
 
 
 def price(api: Any, chat_id: str | None, requests: list[tuple[str, int, int, int]], embed_tokens: int) -> dict[str, Any]:
-    """The money for `requests` [(step, count, tokens in each, tokens out each)] and `embed_tokens` of vectors.
-    `cost` is None when the model's price is not known (the text then says so: never a made-up number)."""
+    """The money for `requests` [(step, count, tokens in each, tokens out each)] and `embed_tokens` of vectors."""
     _, model, p = llm_target(api, chat_id)
     emodel, ep = embed_target(api)
     tin = sum(n * i for _, n, i, _ in requests)
@@ -100,22 +87,26 @@ def _steps_on(api: Any) -> dict[str, bool]:
             "threads": threads.threads_on(s), "faces": faces.faces_on(s)}
 
 
-def progress(api: Any, chat_id: str, path: list[dict[str, Any]]) -> dict[str, tuple[int, int]]:
-    """step -> (chapters done, chapters of the branch) for each switched-on step."""
+def progress(api: Any, chat_id: str, path: list[dict[str, Any]]) -> tuple[dict[str, tuple[int, int]], int]:
+    """(step -> (chapters done, chapters of the branch), failed chapters that hit MAX_TRIES)."""
     db = api.ctx.db
     rows = [p for p in chapters.placed(store.chapter_rows(db, chat_id), path) if p.row["state"] != "deleted"]
     ids = [p.row["id"] for p in rows]
     on = _steps_on(api)
     out: dict[str, tuple[int, int]] = {}
+    failed_count = 0
     sums = store.current_summaries(db, chat_id)
     if on["summary"]:
+        failed_count += sum(1 for p in rows if p.row["state"] == "failed" and int(p.row.get("tries") or 0) >= summaries.MAX_TRIES)
         out["summary"] = (sum(1 for i in ids if i in sums), len(ids))
-    for name, table, flag in (("dev", store.LAYER_RUNS, "dev"), ("threads", store.THREAD_RUNS, "threads"),
-                              ("faces", store.FACE_RUNS, "faces")):
+    for name, table, flag, cap in (("dev", store.LAYER_RUNS, "dev", layers.MAX_TRIES),
+                                   ("threads", store.THREAD_RUNS, "threads", threads.MAX_TRIES),
+                                   ("faces", store.FACE_RUNS, "faces", faces.MAX_TRIES)):
         if on[flag]:
             runs = store.runs(db, table, chat_id)
             out[name] = (sum(1 for i in ids if runs.get(i, {}).get("state") == "done"), len(ids))
-    return out
+            failed_count += sum(1 for i in ids if runs.get(i, {}).get("state") == "failed" and runs[i]["tries"] >= cap)
+    return out, failed_count
 
 
 def estimate(api: Any, chat_id: str) -> dict[str, Any]:
@@ -169,7 +160,6 @@ def estimate(api: Any, chat_id: str) -> dict[str, Any]:
 
 
 def _vector_tokens(api: Any, chat_id: str, path: list[dict[str, Any]]) -> int:
-    """Tokens of the pieces that still need a vector (nothing without a vector connection)."""
     model = api.vectors_model()
     if not model:
         return 0
@@ -211,15 +201,15 @@ def stop(api: Any, chat_id: str) -> None:
 
 
 def state(api: Any, chat_id: str) -> dict[str, Any]:
-    """Progress of «Разобрать весь чат»: on / finished, per step, the real spending since the start."""
+    """Progress of «Разобрать весь чат»: on / finished, per step, failed count, real spending since start."""
     mark = api.storage(chat_id).get(KEY) or {}
     path = api.ctx.chats.active_path(chat_id)
-    done = progress(api, chat_id, path)
+    done, failed = progress(api, chat_id, path)
     job = api.job_status(f"chat:{chat_id}")
     size = max(4, int(api.settings["chapter_size"]))
     rows = chapters.placed(store.chapter_rows(api.ctx.db, chat_id), path)
     open_n = len([m for m in path[chapters.open_start(rows):] if pieces.eligible(m)])
-    left = sum(total - got for got, total in done.values()) + (1 if open_n > size else 0)
+    left = max(0, sum(total - got for got, total in done.values()) - failed) + (1 if open_n > size else 0)
     working = bool(job["running"] or job["queued"])
     if mark.get("on") and not working and left == 0 and store.is_enabled(api.ctx.db, chat_id):
         mark = {**mark, "on": False, "finished": now_iso()}
@@ -227,7 +217,7 @@ def state(api: Any, chat_id: str) -> dict[str, Any]:
     out: dict[str, Any] = {"on": bool(mark.get("on")), "finished": bool(mark.get("finished")),
                            "started": mark.get("started", ""), "estimate": (mark.get("estimate") or {}).get("price_text", ""),
                            "steps": [{"step": k, "name": STEP_NAMES[k], "done": g, "total": t} for k, (g, t) in done.items()],
-                           "left": left, "job": job}
+                           "left": left, "failed": failed, "job": job}
     if mark.get("started"):
         spent = spent_since(api, chat_id, mark["started"])
         out["spent"] = {**spent, "text": money_text(api.ctx, spent["cost"])}

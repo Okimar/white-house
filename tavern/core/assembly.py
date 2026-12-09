@@ -787,6 +787,8 @@ def assemble(data: PromptInput) -> Prompt:
     dropped: dict[str, Any] = {"messages": 0, "members": [], "lore": list(data.lore_dropped),
                                "extras": list(data.extras_dropped), "memory": [], "examples": []}
     history_ids = [m["id"] for m in data.history]  # the whole branch, in order
+    visible_ids = [m["id"] for m in data.history if not m.get("exclude_from_prompt")]
+    visible_set = set(visible_ids)
 
     def total() -> int:
         return (_tokens(before) + _tokens(after) + _tokens(messages) + _tokens(tail) + _tokens(head)
@@ -816,8 +818,10 @@ def assemble(data: PromptInput) -> Prompt:
             sent_now = {e.source for e in messages}
             tail_ids = history_ids[history_ids.index(data.tail_from):]
             keep = max(keep, sum(1 for i in tail_ids if f"message:{i}" in sent_now))
-        reserve = data.memory_reserve if cond else 0
-        drop_oldest(keep, data.max_context_tokens - reserve)
+        # History first: only reserve room for memory when the full prompt actually exceeds the window.
+        if total() > data.max_context_tokens:
+            reserve = data.memory_reserve if cond else 0
+            drop_oldest(keep, data.max_context_tokens - reserve)
         for _, entry in sorted(ranked, key=lambda r: r[0]):  # a plugin's text that is not a must goes before cards
             if total() <= data.max_context_tokens:
                 break
@@ -837,10 +841,10 @@ def assemble(data: PromptInput) -> Prompt:
             dropped["members"].append(member.name)
         drop_oldest(1, data.max_context_tokens)
 
-    # Conditional extras (the memory): only for history messages that were really left out, while they fit.
+    # Conditional extras (the memory): only for visible history messages that were really left out, while they fit.
     if cond:
         sent_ids = {e.source.removeprefix("message:") for e in messages}
-        left_out = {i for i in history_ids if i not in sent_ids}
+        left_out = {i for i in visible_ids if i not in sent_ids}
         reserve_left = data.memory_reserve or None
         used = 0
         chosen: list[tuple[int, int, Entry]] = []  # (story order, list order, entry)
@@ -854,7 +858,8 @@ def assemble(data: PromptInput) -> Prompt:
                 if first not in history_ids or last not in history_ids:
                     continue
                 low, high = sorted((history_ids.index(first), history_ids.index(last)))
-                if not all(i in left_out for i in history_ids[low:high + 1]):
+                span_visible = [i for i in history_ids[low:high + 1] if i in visible_set]
+                if not span_visible or not all(i in left_out for i in span_visible):
                     continue
             elif not left_out:
                 continue

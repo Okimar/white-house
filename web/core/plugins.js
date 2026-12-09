@@ -43,11 +43,12 @@ import { api } from "./api.js";
 import { Select } from "../components/Select.js";
 import { Icon, IconButton } from "../components/Icon.js";
 import { ask, askText } from "../components/Dialogs.js";
+import { openMenu } from "../components/Menu.js";
 import { notify } from "./notify.js";
 import { SAFE_MODE, on as onEvent } from "./theme.js";
 
 const ui = { messageButtons: [], messageFooters: [], composerButtons: [], composerHelpers: [], assistantButtons: [], messageTrees: [], panels: [],
-  windows: [], messageDividers: [], messageMenus: [], statuses: [] };
+  windows: [], settingsPanels: [], messageDividers: [], messageMenus: [], statuses: [] };
 const listeners = new Set();
 const loaded = new Map(); // id -> {hash, controller, cleanup}
 const current = new Map(); // id -> plugin summary from /api/plugins (fresh settings)
@@ -176,9 +177,16 @@ async function load(p) {
     status: (fn) => add("statuses", { fn: guard(fn) }),
     window: ({ icon, title, render, button = true }) => {
       const win = { icon, title, button, render: guard(render), shown: false, key: p.id + ":w" + ui.windows.length,
-        ui: { html, useState, useEffect, useRef, Select, Icon, IconButton, ask, askText, toast: (text, kind) => notify(text, kind) } };
+        ui: { html, useState, useEffect, useRef, Select, Icon, IconButton, ask, askText, openMenu,
+          apiGet: (path) => api.get(path), toast: (text, kind) => notify(text, kind) } };
       add("windows", win);
       return { open: () => setWindow(win.key, true), close: () => setWindow(win.key, false) };
+    },
+    settingsPanel: ({ title, render }) => {
+      const panel = { title, render: guard(render), key: p.id + ":sp" + ui.settingsPanels.length,
+        ui: { html, useState, useEffect, useRef, Select, Icon, IconButton, ask, askText, openMenu,
+          apiGet: (path) => api.get(path), toast: (text, kind) => notify(text, kind) } };
+      add("settingsPanels", panel);
     },
     panel: ({ icon, title, render }) => {
       const panel = { icon, title, render: guard(render), shown: false, key: p.id + ":" + ui.panels.length };

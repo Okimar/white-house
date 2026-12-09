@@ -202,7 +202,7 @@ async def test_the_assistant_edits_a_summary_and_undo_puts_it_back(client, ctx, 
 
 async def test_a_mini_card_and_a_paid_run_need_the_users_yes(client, ctx, fake_llm):
     _, chat_id, ids, made = await made_memory(client, ctx, fake_llm)
-    for action in ("face_add", "bulk_start", "doc_start", "doc_delete", "face_make_real"):
+    for action in ("face_add", "bulk_start", "face_make_real"):
         question = assistant_app._ask_app_call(env(ctx, chat_id), {
             "method": "POST", "path": f"/plugins/memory/actions/{action}"})
         assert question, action
@@ -367,7 +367,7 @@ async def test_every_new_or_touched_setting_has_a_folded_explanation(client):
     plugins = (await client.get("/api/plugins")).json()["plugins"]
     memory = next(p for p in plugins if p["id"] == "memory")
     fields = {f["key"]: f for f in memory["settings"]}
-    for key in ("docs_percent", "memory_connection", "memory_model_name"):
+    for key in ("recall", "max_input_tokens", "memory_connection", "memory_model_name"):
         assert len(fields[key].get("help", "")) > 80, key
     source = open("web/components/Plugins.js", encoding="utf-8").read()
     assert "<details" in source and "Что это?" in source  # help is folded, a small «Что это?» that opens

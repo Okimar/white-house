@@ -51,6 +51,29 @@ GateFn = Callable[[], Awaitable[None]]
 CalibrateFn = Callable[[list[ChatMessage], int], None]
 
 
+_OVERFLOW_MARKERS = (
+    "prompt is too long",
+    "too long",
+    "token budget",
+    "context length",
+    "context_length",
+    "maximum context",
+    "exceeds the",
+    "input token",
+    "too many tokens",
+)
+
+
+def is_context_overflow(exc: BaseException) -> bool:
+    """True when a provider rejected a request because its input exceeded the context / turn token budget."""
+    if not isinstance(exc, ProviderError):
+        return False
+    if exc.upstream_status not in (0, 400, 413) and exc.reason != "request":
+        return False
+    text = f"{getattr(exc, 'message', '')} {exc}".casefold()
+    return any(marker in text for marker in _OVERFLOW_MARKERS)
+
+
 class LLMClient:
     def __init__(
         self,
@@ -226,7 +249,7 @@ class LLMClient:
             try:
                 result = await self.generate(history, response_format=fmt if native else None, **opts)
             except ProviderError as exc:
-                if not native or exc.reason != "request":
+                if not native or exc.reason != "request" or is_context_overflow(exc):
                     raise
                 native = False  # the backend does not take the JSON mode: words only
                 result = await self.generate(history, **opts)

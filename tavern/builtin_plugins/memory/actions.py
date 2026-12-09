@@ -89,13 +89,17 @@ def summary_versions(db: Database, chat_id: str, chapter_id: str) -> list[dict[s
 
 
 def ask_resummarize(db: Database, chat_id: str, path: list[dict[str, Any]], chapter_id: str, storage: Any) -> None:
-    """«Пересказать заново»: the job takes this chapter next, with «Пересказы глав» off too. Never over a lock."""
+    """«Пересказать заново»: reset failure counters and wake the job for this chapter. Never over a lock."""
     placed = on_path(db, chat_id, path, chapter_id)
     current = store.current_summaries(db, chat_id).get(placed.row["id"])
     if current is not None and current["locked"]:
         raise chapters.ChapterError("Пересказ под замком: сначала снимите замок")
     if placed.row["state"] == "deleted":
         raise chapters.ChapterError("Глава удалена: сначала верните её")
+    if placed.row.get("tries") or placed.row.get("error") or placed.row["state"] == "failed":
+        new_state = "summarized" if current is not None else "raw"
+        store.put_chapters(db, [{**placed.row, "tries": 0, "error": "", "failed_at": "",
+                                 "state": new_state if placed.row["state"] == "failed" else placed.row["state"]}])
     storage.set("force", sorted({*storage.get("force", []), placed.row["id"]}))
 
 

@@ -1,35 +1,17 @@
-"""What the memory adds to a reply (`chat.before_generate`), and when it asks for the query vectors.
+"""What Memory++ adds to a reply (`chat.before_generate`) and what it records after (`prompt.built`).
 
-No model call and no embedding request of its own: it uses the reply's ONE meaning request
-(`job.meaning`, services/character_tree.Meaning: the query vectors the bubbles and lorebooks already paid for).
-The filter event `meaning.wanted` makes that request happen even for a chat without lorebooks.
-
-HISTORY FIRST: the plugin only offers candidates, each an `Extra` whose `covers` is the range of messages it stands
-for; the assembler (core/assembly.py) sends one only when all those messages were really left out of the prompt, and
-only while the memory's own budget (`memory_reserve`) lasts. The plugin RANKS the offers (best first: they get the
-budget) and gives each its place in the story (`Extra.order`), so the prompt tells them in story order. The live tail
-(`tail_percent` of the window, at least `tail_min` messages, newest first) is never cut before older messages:
-`tail_from`. With no window known (`max_context_tokens` 0) the whole history goes as it always did and only
-`{{summary}}` is filled.
-
-What is offered, in this ranking (ADR 0019 4.1):
-  1. «Сюжет до сих пор» of this branch (`if_dropped`: whenever anything was left out); also `{{summary}}`;
-  2. chapters of this branch found by the reply's query, two levels: the summary's score S and the best piece's P.
-     P > S + margin → the best piece with one neighbour each side («Ранее в истории: Глава N», covers = their
-     range); otherwise the summary (covers = the whole chapter). «Вся глава» → the full text. Each chapter's forms
-     are alternatives (`Extra.group`): when the summary cannot go (part of the chapter is still in the window, or
-     it does not fit) its pieces may;
-  3. chapters found in one of the last `sticky` replies and not found now, in the form they went then;
-  4. pieces of old messages that are in no chapter yet (the job lags, e.g. right after an import).
-Unconditional (M4, `layers.contribute`, whatever the window): each member's «Развитие» right after its card, and the
-«Сейчас:» line of each chosen lorebook bubble appended to its text for this reply (`lore_rewritten`); M5,
-`threads.contribute`: the speaker's vows after their card, and the «Слово и нити» records relevant to this reply
-that the speaker may know (scored with the same one meaning request); M6, `faces.contribute`: the mini-cards of the
-side characters named in the last messages or found by that same request («Лица»).
-The budget (`budget`): `memory_percent` of the window (15 %), never less than `memory_tokens` (1500).
-Group chats: a chapter goes only to a speaking member who was in it, or one with «Помнит всё»; the plot goes to
-everyone; the user's own turn (impersonation) sees everything.
-Which chapters really went is learned in `prompt.built` (`record_hits`) and kept for the sticky rule.
+v2 flow:
+  1. `{{summary}}` macro value from «Сюжет до сих пор».
+  2. Unconditional development layers & «Сейчас:» lines (`layers.contribute`).
+  3. Always-on `[Оглавление истории]` (`recall.chapter_index`) whenever closed chapters exist — so the model knows
+     the whole story timeline even at 200k context where nothing was trimmed.
+  4. Optional fast Active Recall (`recall.active_recall`): asks the memory model which chapters (summary OR exact
+     verbatim messages), side faces, or open threads matter for this reply.
+  5. `threads.contribute` (with `recalled_ids` + free-form categories + `pinned` vows/principles) and `faces.contribute`.
+  6. Passive ranked chapter/piece offers when context is trimmed (by `max_context_tokens` OR preset history limit),
+     deduplicated against recalled chapters and without double-counting member names in keyword stems.
+  7. In `prompt.built` (`record_hits`), saves sticky hits AND a compact `last_inject` diagnostic snapshot so the user
+     can inspect what memory actually sent to the model.
 """
 
 from __future__ import annotations
@@ -42,8 +24,9 @@ from typing import Any
 from tavern.core.assembly import Extra
 from tavern.core.prompt import estimate_tokens
 from tavern.services import character_tree
+from tavern.util.ids import now_iso
 
-from . import chapters, docs, faces, layers, pieces, search, store, threads
+from . import chapters, faces, layers, pieces, recall, search, store, threads
 
 MAX_OFFERS = 40  # chapter / piece offers per reply at most (the assembler sends only what was left out and fits)
 SCAN_CHARS = 4000
@@ -68,12 +51,8 @@ def tail(history: list[dict[str, Any]], max_context: int, percent: float, minimu
     return taken[-1], set(taken)
 
 
-_DOC_CACHE = docs.DocVectorCache()  # used when the caller keeps none (tests)
-
-
 def budget(settings: dict[str, Any], max_context: int) -> int:
-    """The memory's own budget: `memory_percent` of the window, but never less than `memory_tokens` (M4: a fixed 1500
-    fitted only one summary and the plot in a large window)."""
+    """The memory's own budget: `memory_percent` of the window, but never less than `memory_tokens`."""
     floor = int(settings.get("memory_tokens") or 0)
     percent = float(settings.get("memory_percent") or 0)
     return max(floor, int(max_context * percent / 100))
@@ -92,8 +71,7 @@ def wants_meaning(api: Any, value: bool = False, chat: dict[str, Any] | None = N
     model = api.vectors_model()
     if not model:
         return None
-    mine = store.vector_count(api.ctx.db, chat["id"], model) > 0
-    return True if mine or docs.has_vectors(api.ctx.db, chat["id"], model) else None
+    return True if store.vector_count(api.ctx.db, chat["id"], model) > 0 else None
 
 
 @lru_cache(maxsize=4096)
@@ -111,65 +89,6 @@ class Offer:
     hits: dict[str, tuple[str, str]] = field(default_factory=dict)  # extra source -> (chapter id, form) to remember
 
 
-async def contribute(api: Any, cache: store.VectorCache, job: Any, pending: dict[str, Any] | None = None,
-                     docs_cache: docs.DocVectorCache | None = None) -> None:
-    """The `chat.before_generate` handler: tail, candidates, scoring, extras."""
-    ctx = api.ctx
-    db = ctx.db
-    chat_id = job.chat["id"]
-    prompt = job.prompt_input
-    if prompt is None or not store.is_enabled(db, chat_id):
-        return
-    settings = api.settings
-    history = list(job.history)
-    plot = store.plot_for_path(db, chat_id, {m["id"] for m in history})
-    if plot is not None and plot["text"].strip():
-        prompt.values["summary"] = plot["text"]  # {{summary}} in a preset, whatever the window
-    layers.contribute(api, job, history)  # M4: development after the cards, «Сейчас:» lines; whatever the window
-    meaning_messages = int(character_tree.retrieval_settings(ctx).get("meaning_messages") or 3)
-    scan = scan_texts(history, meaning_messages)
-    threads.contribute(api, cache, job, history, scan)  # M5: the speaker's word
-    faces.contribute(api, cache, job, history, scan)  # M6: the side characters this reply is about
-    docs.contribute(api, docs_cache or _DOC_CACHE, job, scan)  # M8: documents attached to this chat
-    if not job.max_context_tokens:
-        return
-    tail_from, tail_ids = tail(history, job.max_context_tokens, float(settings["tail_percent"]),
-                               int(settings["tail_min"]))
-    if tail_from is None:
-        return
-    prompt.tail_from = tail_from
-    prompt.memory_reserve = budget(settings, job.max_context_tokens)
-    generation = store.next_generation(db, chat_id)
-    first: list[Offer] = []
-    if plot is not None and plot["text"].strip():  # the plot is first in the ranking and first in the block
-        first.append(Offer(2.0, -1, [Extra(text=f"[Сюжет до сих пор]\n{plot['text'].strip()}",
-                                           source="plugin:memory:plot", label="Сюжет до сих пор", if_dropped=True)]))
-    offers = _chapter_offers(api, cache, job, history, tail_ids, generation)
-    offers.sort(key=lambda o: (-o.score, o.order))
-    remember: dict[str, tuple[str, str]] = {}
-    for offer in [*first, *offers[:MAX_OFFERS]]:
-        for extra in offer.extras:
-            extra.order = offer.order
-            prompt.extras.append(extra)
-        remember.update(offer.hits)
-    if pending is not None and remember:
-        if len(pending) > 50:  # replies that never reached prompt.built (a failure before it)
-            pending.clear()
-        pending[job.message_id or chat_id] = {"chat_id": chat_id, "generation": generation, "hits": remember}
-
-
-def record_hits(api: Any, job: Any, pending: dict[str, Any]) -> None:
-    """`prompt.built`: the chapters that really went into this reply are remembered for the sticky rule."""
-    found = pending.pop(job.message_id or job.chat["id"], None)
-    if not found or job.prompt is None:
-        return
-    sent = {entry.source for entry in job.prompt.entries}
-    items = [(chapter_id, found["generation"], what) for source, (chapter_id, what) in found["hits"].items()
-             if source in sent]
-    if items:
-        store.put_hits(api.ctx.db, found["chat_id"], items)
-
-
 def _speaker(prompt: Any) -> tuple[str, bool]:
     """(the speaking member's character id, several characters in the chat). '' = the user's own turn."""
     if getattr(prompt, "impersonate", False):
@@ -178,8 +97,167 @@ def _speaker(prompt: Any) -> tuple[str, bool]:
     return (primary.character_id if primary else ""), bool(prompt.several)
 
 
+def _allowed_placed(db: Any, chat_id: str, history: list[dict[str, Any]], prompt: Any) -> list[chapters.Placed]:
+    placed = [p for p in chapters.placed(store.chapter_rows(db, chat_id), history) if p.row["state"] != "deleted"]
+    speaker, several = _speaker(prompt)
+    flags = store.member_flags(db, chat_id)
+    remembers_all = bool(flags.get(speaker, {}).get("remembers_all"))
+    return [p for p in placed
+            if search.member_allowed(p.row["participants"], speaker, several=several, remembers_all=remembers_all)]
+
+
+def _preset_trims_history(prompt: Any) -> bool:
+    preset = getattr(prompt, "preset", None) or {}
+    hist = preset.get("history") if isinstance(preset, dict) else {}
+    if not isinstance(hist, dict):
+        return False
+    mode = hist.get("mode")
+    return mode == "last" or int(hist.get("max_tokens") or 0) > 0
+
+
+async def contribute(api: Any, cache: store.VectorCache, job: Any, pending: dict[str, Any] | None = None,
+                     _unused_docs_cache: Any = None) -> None:
+    """The `chat.before_generate` handler: index, active recall, layers, threads, faces, tail, passive offers."""
+    ctx = api.ctx
+    db = ctx.db
+    chat_id = job.chat["id"]
+    prompt = job.prompt_input
+    if prompt is None or not store.is_enabled(db, chat_id):
+        return
+    settings = api.settings
+    history = list(job.history)
+    history_ids = {m["id"] for m in history}
+    plot = store.plot_for_path(db, chat_id, history_ids)
+    if plot is not None and plot["text"].strip():
+        prompt.values["summary"] = plot["text"]  # {{summary}} in a preset, whatever the window
+    layers.contribute(api, job, history)
+    meaning_messages = int(character_tree.retrieval_settings(ctx).get("meaning_messages") or 3)
+    scan = scan_texts(history, meaning_messages)
+
+    allowed_placed = _allowed_placed(db, chat_id, history, prompt)
+    sums = store.current_summaries(db, chat_id)
+    index_text = recall.chapter_index(allowed_placed, sums, history)
+    if index_text and settings.get("recall", True):
+        prompt.extras.append(Extra(
+            text=index_text,
+            source="plugin:memory:index",
+            label="Оглавление истории",
+            place="memory",
+            drop_rank=recall.INDEX_DROP_RANK,
+            order=-2,
+        ))
+
+    # Build lists of active faces & active threads visible to speaker so Active Recall can reference them
+    members = {m["character_id"] for m in ctx.members.list(chat_id)}
+    active_faces, _ = faces.eligible(ctx, chat_id, members) if faces.faces_on(settings) else ([], set())
+    active_threads: list[tuple[dict[str, Any], Any]] = []
+    if threads.threads_on(settings):
+        speaker, _ = _speaker(prompt)
+        persona = threads.persona_ids(ctx, chat_id)
+        if getattr(prompt, "impersonate", False):
+            speakers = persona
+        else:
+            others_m = [m for m in prompt.members if not m.is_me]
+            primary = next((m for m in prompt.members if m.primary), others_m[0] if others_m else None)
+            speakers = persona if (primary and primary.is_me) else ({primary.character_id} if primary else persona)
+        remembers_all = any(store.member_flags(db, chat_id).get(s, {}).get("remembers_all") for s in speakers)
+        for row, state in threads.on_branch(db, chat_id, history_ids, quests=threads.quests_on(settings)):
+            status, knows = threads.status_of(state), threads.knows_of(row, state)
+            if status in ("kept", "dropped"):
+                continue
+            if not threads.may_know(row, knows, speakers, persona, remembers_all=remembers_all):
+                continue
+            active_threads.append((row, state))
+
+    recalled = await recall.active_recall(api, job, history, allowed_placed, sums, active_faces, active_threads, scan)
+    for extra in recalled["extras"]:
+        prompt.extras.append(extra)
+    # When active_recall is off (`recall=False`), fall back to ranking chapters by vector/keywords even in legacy callers.
+    threads.contribute(api, cache, job, history, scan, recalled_ids=recalled["thread_ids"] if recalled["used"] else None)
+    faces.contribute(api, cache, job, history, scan, recalled_ids=recalled["face_ids"] if recalled["used"] else None)
+
+    remember: dict[str, tuple[str, str]] = {}
+    generation = 0
+    trims_by_preset = _preset_trims_history(prompt)
+    if job.max_context_tokens or trims_by_preset:
+        eff_window = int(job.max_context_tokens or 16000)
+        tail_from, tail_ids = tail(history, eff_window, float(settings["tail_percent"]), int(settings["tail_min"]))
+        if tail_from is not None:
+            if job.max_context_tokens:
+                prompt.tail_from = tail_from
+                prompt.memory_reserve = budget(settings, job.max_context_tokens)
+            elif not prompt.memory_reserve:
+                prompt.memory_reserve = int(settings.get("memory_tokens") or 1500)
+            generation = store.next_generation(db, chat_id)
+            first: list[Offer] = []
+            if plot is not None and plot["text"].strip():
+                first.append(Offer(2.0, -1, [Extra(
+                    text=f"[Сюжет до сих пор]\n{plot['text'].strip()}",
+                    source="plugin:memory:plot", label="Сюжет до сих пор", if_dropped=True)]))
+            offers = _chapter_offers(api, cache, job, history, tail_ids, generation,
+                                     skip_chapters=recalled["chapter_ids"])
+            offers.sort(key=lambda o: (-o.score, o.order))
+            for offer in [*first, *offers[:MAX_OFFERS]]:
+                for extra in offer.extras:
+                    extra.order = offer.order
+                    prompt.extras.append(extra)
+                remember.update(offer.hits)
+
+    if pending is not None:
+        if len(pending) > 50:  # replies that never reached prompt.built (a failure before it)
+            pending.clear()
+        pending[job.message_id or chat_id] = {
+            "chat_id": chat_id,
+            "generation": generation,
+            "hits": remember,
+            "recall_used": recalled["used"],
+            "recall_error": recalled["error"],
+            "history_total": sum(1 for m in history if not m.get("exclude_from_prompt")),
+            "max_context_tokens": int(job.max_context_tokens or 0),
+        }
+
+
+def record_hits(api: Any, job: Any, pending: dict[str, Any]) -> None:
+    """`prompt.built`: remember sticky chapters and save diagnostic snapshot of what went into the prompt."""
+    found = pending.pop(job.message_id or job.chat["id"], None)
+    if not found or job.prompt is None:
+        return
+    chat_id = found["chat_id"]
+    sent = {entry.source for entry in job.prompt.entries}
+    items = [(chapter_id, found["generation"], what) for source, (chapter_id, what) in found["hits"].items()
+             if source in sent and found["generation"]]
+    if items:
+        store.put_hits(api.ctx.db, chat_id, items)
+
+    history_sent = sum(1 for e in job.prompt.entries if str(e.source or "").startswith("message:"))
+    history_total = int(found.get("history_total") or history_sent)
+    history_dropped = max(0, history_total - history_sent)
+    lore_entries = [e for e in job.prompt.entries if "lore" in str(e.source or "") or str(e.kind or "") == "lore"]
+    memory_entries = [
+        {"label": e.label or e.source, "source": e.source, "tokens": estimate_tokens(e.text)}
+        for e in job.prompt.entries
+        if str(e.source or "").startswith("plugin:memory:")
+    ]
+    dropped_info = getattr(job.prompt, "dropped", None) or {}
+    extras_dropped = list(dropped_info.get("extras") or [])
+    store.save_last_inject(api.ctx.db, chat_id, {
+        "at": now_iso(),
+        "max_context_tokens": int(found.get("max_context_tokens") or 0),
+        "history_total": history_total,
+        "history_sent": history_sent,
+        "history_dropped": history_dropped,
+        "lore_count": len(lore_entries),
+        "lore_tokens": sum(estimate_tokens(e.text) for e in lore_entries),
+        "memory_entries": memory_entries,
+        "recall_used": bool(found.get("recall_used")),
+        "recall_error": str(found.get("recall_error") or ""),
+        "extras_dropped": extras_dropped,
+    })
+
+
 def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[dict[str, Any]],
-                    tail_ids: set[str], generation: int) -> list[Offer]:
+                    tail_ids: set[str], generation: int, *,
+                    skip_chapters: set[str] | None = None) -> list[Offer]:
     ctx = api.ctx
     db = ctx.db
     chat_id = job.chat["id"]
@@ -187,28 +265,31 @@ def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[
     settings = api.settings
     index = {m["id"]: i for i, m in enumerate(history)}
     tail_start = min((index[i] for i in tail_ids if i in index), default=len(history))
-    placed = [p for p in chapters.placed(store.chapter_rows(db, chat_id), history) if p.row["state"] != "deleted"]
-    numbers = {p.row["id"]: n for n, p in enumerate(placed, 1)}
+    all_placed = [p for p in chapters.placed(store.chapter_rows(db, chat_id), history) if p.row["state"] != "deleted"]
+    numbers = {p.row["id"]: n for n, p in enumerate(all_placed, 1)}
     speaker, several = _speaker(prompt)
     flags = store.member_flags(db, chat_id)
     remembers_all = bool(flags.get(speaker, {}).get("remembers_all"))
-    allowed = {p.row["id"] for p in placed
+    allowed = {p.row["id"] for p in all_placed
                if search.member_allowed(p.row["participants"], speaker, several=several, remembers_all=remembers_all)}
-    placed = [p for p in placed if p.row["id"] in allowed]
+    placed = [p for p in all_placed if p.row["id"] in allowed]
     home_of: dict[int, chapters.Placed] = {}
     for p in placed:
         for i in range(p.lo, p.hi + 1):
             home_of[i] = p
-    closed_by_others = {i for p in chapters.placed(store.chapter_rows(db, chat_id), history)
-                        if p.row["id"] not in allowed and p.row["state"] != "deleted" for i in range(p.lo, p.hi + 1)}
+    closed_by_others = {i for p in all_placed if p.row["id"] not in allowed for i in range(p.lo, p.hi + 1)}
+    skipped = skip_chapters or set()
     candidates = [search.Candidate(p["id"], p["message_id"], index[p["message_id"]], p["hash"], p["tokens"],
                                    tuple(p["keywords"]))
                   for p in store.pieces(db, chat_id)
                   if p["message_id"] in index and p["message_id"] not in tail_ids
-                  and index[p["message_id"]] not in closed_by_others]
+                  and index[p["message_id"]] not in closed_by_others
+                  and not (home_of.get(index[p["message_id"]]) and home_of[index[p["message_id"]]].row["id"] in skipped)]
     summaries = store.current_summaries(db, chat_id)
     summary_of: dict[str, dict[str, Any]] = {}
     for p in placed:
+        if p.row["id"] in skipped:
+            continue
         summary = summaries.get(p.row["id"])
         if summary is None or not summary["text"].strip() or p.hi >= tail_start:
             continue  # a chapter reaching into the live tail can never be left out whole
@@ -217,7 +298,7 @@ def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[
         candidates.append(search.Candidate("s:" + p.row["id"], p.row["last_id"], p.lo, pieces.text_hash(text),
                                            estimate_tokens(text), summary_keywords(text)))
     hits = {cid: hit for cid, hit in store.hits(db, chat_id).items()
-            if search.sticky_live(hit[0], generation, int(settings.get("sticky") or 0))}
+            if cid not in skipped and search.sticky_live(hit[0], generation, int(settings.get("sticky") or 0))}
     if not candidates:
         return []
     model = api.vectors_model()
@@ -228,7 +309,8 @@ def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[
         queries = [search.unit(q) for q in meaning.queries]
     retrieval = character_tree.retrieval_settings(ctx)
     texts = scan_texts(history, int(retrieval.get("meaning_messages") or 3))
-    stems = search.query_stems(texts, [m.name for m in prompt.members])
+    # Do NOT pass [m.name for m in prompt.members]: inflating matches on speaker names pulled random chapters
+    stems = search.query_stems(texts)
     scored = search.score(candidates, vectors, queries, stems, float(retrieval["threshold"]))
     piece_rows = [c for c in candidates if not c.piece_id.startswith("s:")]
 
@@ -277,26 +359,27 @@ def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[
                      covers=(history[p.lo]["id"], history[p.hi]["id"]), group=p.row["id"])
 
     def offer(p: chapters.Placed, form: str, score: float, group: list[search.Candidate]) -> Offer | None:
-        """The chapter in `form` first, then its pieces as the alternative for when that form cannot go."""
         extras: list[Extra] = []
-        hits: dict[str, tuple[str, str]] = {}
+        hits_map: dict[str, tuple[str, str]] = {}
         if form == "whole":
             extra = whole_extra(p)
             extras.append(extra)
-            hits[extra.source] = (p.row["id"], "whole")
+            hits_map[extra.source] = (p.row["id"], "whole")
         elif form == "summary" and p.row["id"] in summary_of:
             extra = summary_extra(p)
             extras.append(extra)
-            hits[extra.source] = (p.row["id"], "summary")
+            hits_map[extra.source] = (p.row["id"], "summary")
         piece_extra = pieces_extra(p, group) if group else None
         if piece_extra is not None:
             extras.append(piece_extra)
-            hits[piece_extra.source] = (p.row["id"], "pieces:" + ",".join(c.piece_id for c in group))
-        return Offer(score, p.lo, extras, hits) if extras else None
+            hits_map[piece_extra.source] = (p.row["id"], "pieces:" + ",".join(c.piece_id for c in group))
+        return Offer(score, p.lo, extras, hits_map) if extras else None
 
     out: list[Offer] = []
     for p in placed:
         cid = p.row["id"]
+        if cid in skipped:
+            continue
         found = by_chapter.get(cid, [])
         s_score = summary_score.get(cid)
         best = found[0] if found else None
@@ -317,10 +400,7 @@ def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[
                 out.append(made)
             continue
         group = neighbours(p, best.candidate.piece_id) if best else []
-        if p.row["whole"]:
-            form = "whole"
-        else:
-            form = search.choose_form(s_score if cid in summary_of else None, p_score)
+        form = "whole" if p.row["whole"] else search.choose_form(s_score if cid in summary_of else None, p_score)
         made = offer(p, form, max(p_score, s_score or 0.0), group)
         if made is not None:
             out.append(made)
@@ -345,4 +425,4 @@ def _label(history: list[dict[str, Any]], index: int) -> str:
 def _text(history: list[dict[str, Any]], candidate: search.Candidate) -> str | None:
     message = history[candidate.index]
     spec = {s.hash: s for s in pieces.specs_for(message)}.get(candidate.hash)
-    return None if spec is None else spec.text  # None: the message changed since the piece was cut
+    return None if spec is None else spec.text

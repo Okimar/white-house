@@ -219,7 +219,11 @@ def score_gaps(messages: list[dict[str, Any]], *, known: frozenset[str] = frozen
     for i in range(1, n):
         message = messages[i]
         ooc = is_ooc(texts[i])
-        cut_ok = message.get("role") == "user" and not ooc
+        # Normally cut before user turns; in group RP (6+ consecutive non-user turns) or on explicit markers
+        # (***, Chapter, Meanwhile) allow cutting before an assistant message too so scenes don't drag to 3N.
+        strength_preview = marks[i][0]
+        non_user_run = all(messages[j].get("role") != "user" for j in range(max(0, i - 5), i + 1)) and i >= 5
+        cut_ok = not ooc and (message.get("role") == "user" or strength_preview >= STRONG_TIME or non_user_run)
         if ooc:
             gaps.append(Gap(i, 0.0, ("OOC",), False))
             continue
@@ -316,14 +320,24 @@ NUMBER of the last message that still belongs to the first scene (the next scene
 MAX_JUDGE_CHARS = 500
 
 
-def judge_messages(window: list[dict[str, Any]], hints: list[Gap]) -> list[ChatMessage]:
-    """The judge's request: the open part numbered by message number (depth + 1), the script's candidates as hints."""
-    lines = []
+def judge_messages(window: list[dict[str, Any]], hints: list[Gap], max_tokens: int = 8000) -> list[ChatMessage]:
+    """The judge's request: the open part numbered by message number (depth + 1), capped within `max_tokens`."""
+    raw_lines: list[tuple[str, str]] = []
     for message in window:
         text = " ".join((message.get("content") or "").split())
         if len(text) > MAX_JUDGE_CHARS:
             text = text[:MAX_JUDGE_CHARS] + "…"
-        lines.append(f"[{message['depth'] + 1}] {message.get('name') or message['role']}: {text}")
+        raw_lines.append((f"[{message['depth'] + 1}] {message.get('name') or message['role']}", text))
+    # Enforce max_tokens budget by shrinking per-message snippet length if the open window is huge
+    per_char = MAX_JUDGE_CHARS
+    while per_char >= 80:
+        lines = [f"{head}: {txt[:per_char] + ('…' if len(txt) > per_char else '')}" for head, txt in raw_lines]
+        joined = "\n".join(lines)
+        if len(joined) // 3 <= max(1000, max_tokens - 350):
+            break
+        per_char = per_char * 2 // 3
+    else:
+        lines = [f"{head}: {txt[:80]}" for head, txt in raw_lines]
     hint = ""
     if hints:
         numbers = ", ".join(str(window[g.index - 1]["depth"] + 1) for g in hints)
