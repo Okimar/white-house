@@ -471,7 +471,8 @@ function App() {
     if (!sheet) return undefined;
     const outside = (e) => {
       const t = e.target;
-      if (t && t.closest && t.closest(".sidebar, .menubar, .phone-nav, .menu, .overlay, .toast, .dialog")) return;
+      const el = t && (t.closest ? t : t.parentElement);
+      if (el && el.closest(".sidebar, .menubar, .phone-nav, .menu, .overlay, .toast, .dialog")) return;
       setSheet(null);
     };
     document.addEventListener("pointerdown", outside, true);
@@ -805,10 +806,6 @@ function App() {
         ${menuMode === "top" && !topFolded && html`<nav class="menubar only-wide" data-slot="menubar" aria-label="Меню">
           ${shown && html`<${IconButton} icon="chevron-down" label="Свернуть меню" class="fold-menu" data-slot="fold-menu"
             onClick=${() => { setSheet(null); setMenuFolded(true); }} />`}
-          <button class=${"brand brand-home" + (!shown ? " is-current" : "")} data-slot="menubar-home"
-            title=${shown ? "На главную: чат останется в списке" : ""}
-            aria-label="На главную" aria-current=${!shown ? "page" : null}
-            onClick=${shown ? goHome : null}>White House</button>
           <span class="menubar-sections">
             ${SECTIONS.map(([id, icon, label]) => html`<${IconButton} key=${id} icon=${icon} label=${label}
               data-slot=${"menubar-" + id} aria-pressed=${sheet === id} aria-haspopup="true" aria-expanded=${sheet === id}
@@ -842,11 +839,11 @@ function App() {
             data-slot="home-back" onClick=${goHome} />`}
           <strong class=${"title" + (shown ? " title-interactive" : "")} data-slot="title"
             role=${shown ? "button" : null} tabindex=${shown ? "0" : null}
-            aria-label=${shown ? `Чат: ${((chat.chat.title || "").trim() || "Без названия")}. Нажмите, чтобы переименовать` : "White House"}
+            aria-label=${shown ? `Чат: ${((chat.chat.title || "").trim() || "Без названия")}. Нажмите, чтобы переименовать` : null}
             title=${shown ? `${((chat.chat.title || "").trim() || "Без названия")} (нажмите, чтобы изменить)` : ""}
             onClick=${shown ? onTitleClick : null}
             onKeyDown=${shown ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onTitleClick(); } } : null}>
-            ${shown ? ((chat.chat.title || "").trim() || "Без названия") : "White House"}
+            ${shown ? ((chat.chat.title || "").trim() || "Без названия") : ""}
           </strong>
           <span class="spacer"></span>
           <nav class="phone-nav only-mobile" data-slot="phone-nav" aria-label="Разделы">

@@ -1622,7 +1622,11 @@ div.assistant-line { display: flex; gap: 6px; align-items: center; }
   .topbar .title.title-interactive { min-height: 44px; display: block; line-height: 44px; margin: 0; padding: 0 4px; }
   .topbar > .spacer { display: none; }
   .phone-nav { flex: none; display: flex; align-items: center; gap: 0; }
+  .topbar[data-home="true"] .title { display: none; }
+  .topbar[data-home="true"] .phone-nav { flex: 1; justify-content: flex-start; gap: 4px; }
+  .topbar[data-home="true"] .phone-nav [data-slot="phone-search"] { margin-left: auto; }
   .topbar .icon-btn, .phone-nav .icon-btn, .topbar .export-chat, .topbar .home-back { width: 36px; min-width: 0; min-height: 44px; flex: none; position: relative; } /* height is 44 for touch */
+  .topbar[data-home="true"] .phone-nav .icon-btn { width: 44px; }
   .phone-folded { flex: none; display: flex; align-items: center; gap: 0; }
   .phone-folded .icon-btn { width: 36px; min-width: 0; min-height: 44px; }
   .has-mark { position: relative; color: var(--accent); }
@@ -1641,8 +1645,8 @@ div.assistant-line { display: flex; gap: 6px; align-items: center; }
     animation: mobile-sheet-in 160ms var(--ease-out);
   }
   @keyframes mobile-sheet-in {
-    from { opacity: 0; transform: translateY(-8px); }
-    to { opacity: 1; transform: translateY(0); }
+    from { opacity: 0; }
+    to { opacity: 1; }
   }
   .side-section { display: none; }
   .sidebar[data-section="chats"] [data-name="chats"], .sidebar[data-section="characters"] [data-name="characters"],
@@ -1996,8 +2000,8 @@ a.button.icon-btn:hover { color: var(--fg); }
 .speakers button { max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .speakers button { display: inline-flex; align-items: center; }
 .sidebar .section-head h2, .sidebar .brand { min-width: 0; }
-/* Side menu: the name is cut from the right (with dots), never from the left behind the fold button */
-.sidebar .side-head .brand-home { justify-content: flex-start; text-align: left; padding: 0 4px; display: block; flex: 0 1 auto; font-size: var(--text-sm); }
+.sidebar .side-head .brand-home { flex: none; }
+.app[data-chat-open="false"] .sidebar [data-slot="home-button"] { display: none; }
 .sidebar .side-head { gap: 4px; }
 @media (max-width: 720px) {
   /* Touch has no hover title: lists wrap so the whole name can be read */
@@ -2009,10 +2013,12 @@ a.button.icon-btn:hover { color: var(--fg); }
 /* Menu: on top (default) or at the side, and folded. On a phone neither applies: the bar's own icons open
    sheets (above). Everything here is wide screens only, so a phone keeps its layout as it was. */
 :where(:root) { --menubar-h: 44px; }
+@media (pointer: coarse) { :where(:root) { --menubar-h: 53px; } }
 .menubar { display: flex; align-items: center; gap: 4px; min-height: var(--menubar-h); padding: 4px 8px; box-sizing: border-box;
-  border-bottom: 1px solid var(--line); background: var(--topbar-bg); }
+  border-bottom: 1px solid var(--line); background: var(--topbar-bg); touch-action: manipulation; }
 .menubar .brand-home { flex: none; }
-.menubar-sections { display: flex; gap: 2px; align-items: center; }
+.menubar-sections { display: flex; gap: 4px; align-items: center; }
+.menubar-sections .icon-btn { touch-action: manipulation; }
 .menubar .has-mark { position: relative; color: var(--accent); }
 .menubar .has-mark::after { content: ""; position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
 .menu-folded { display: flex; align-items: center; gap: 2px; flex: none; }
@@ -2022,28 +2028,29 @@ a.button.icon-btn:hover { color: var(--fg); }
 .topbar[data-home="true"] [data-slot="phone-fold"] { display: none; }
 .sidebar-backdrop { display: none; }
 @media (min-width: 721px) {
-  .app[data-menu="top"] .sidebar { position: absolute; top: var(--menubar-h); left: 8px; z-index: 20; display: none;
-    width: min(420px, calc(100vw - 16px)); max-height: calc(100dvh - var(--menubar-h) - 16px); box-sizing: border-box;
+  .app[data-menu="top"] .sidebar { position: absolute; top: calc(var(--menubar-h) + 4px); left: 8px; z-index: 20; display: none;
+    width: min(420px, calc(100vw - 16px)); max-height: calc(100dvh - var(--notice-h, 0px) - var(--menubar-h) - 16px); box-sizing: border-box;
     border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--menu-shadow); }
   .app[data-menu="top"] .sidebar[data-section="chats"], .app[data-menu="top"] .sidebar[data-section="characters"],
   .app[data-menu="top"] .sidebar[data-section="lorebooks"] {
     display: block;
-    animation: dropdown-sheet-in 140ms var(--ease-out);
-    transform-origin: top left;
+    animation: dropdown-sheet-in 100ms var(--ease-out);
   }
   @keyframes dropdown-sheet-in {
-    from { opacity: 0; transform: translateY(-6px) scale(0.99); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
+    from { opacity: 0; }
+    to { opacity: 1; }
   }
   .app[data-menu="top"] .sidebar > .side-head { display: none; } /* only the sidebar's own head: windows opened from it have theirs */
   .app[data-menu="top"] .side-section { display: none; }
   .app[data-menu="top"] .sidebar[data-section="chats"] [data-name="chats"],
   .app[data-menu="top"] .sidebar[data-section="characters"] [data-name="characters"],
-  .app[data-menu="top"] .sidebar[data-section="lorebooks"] [data-name="lorebooks"] { display: block; }
+  .app[data-menu="top"] .sidebar[data-section="lorebooks"] [data-name="lorebooks"] {
+    display: block;
+    animation: dropdown-sheet-in 90ms var(--ease-out);
+  }
   .app[data-menu="top"] .side-section .section-head { margin-top: 0; }
   .app[data-menu="top"][data-menu-folded="true"] .sidebar { display: none; }
   .app[data-menu="side"][data-menu-folded="true"] .topbar { display: flex; }
-  .app[data-menu="side"][data-menu-folded="true"] .topbar[data-home="true"] .title { display: block; }
 }
 @media (min-width: 1100px) {
   .app[data-menu="side"][data-menu-folded="true"] .sidebar { display: none; }
@@ -2079,9 +2086,6 @@ a.button.icon-btn:hover { color: var(--fg); }
   }
   .app[data-menu="side"] .topbar[data-home="true"][data-folded="false"][data-assistant-busy="false"] {
     display: flex;
-  }
-  .app[data-menu="side"] .topbar[data-home="true"][data-folded="false"] .title {
-    display: block;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -2641,8 +2645,8 @@ label.button:active:not(:disabled),
     overscroll-behavior: contain;
   }
   @keyframes side-sheet-in {
-    from { opacity: 0; transform: translateY(-6px); }
-    to { opacity: 1; transform: translateY(0); }
+    from { opacity: 0; }
+    to { opacity: 1; }
   }
   .dialog {
     padding-bottom: max(16px, env(safe-area-inset-bottom, 16px));

@@ -86,5 +86,9 @@ def test_changes_tab_does_not_claim_deleted_conversations_lose_their_changes():
 def test_top_menu_dropdowns_stay_enabled_when_side_drawer_was_folded():
     main = read("main.js")
     layout = read("core/layout.js")
+    css = read("styles.css")
     assert 'data-menu-folded=${topFolded ? "true" : "false"}' in main
     assert 'if (next === "top") write(KEYS.folded, "0")' in layout
+    assert "--menubar-h: 53px;" in css
+    assert "top: calc(var(--menubar-h) + 4px);" in css
+    assert 'data-slot="menubar-home"' not in main

@@ -5,7 +5,7 @@
 // One rule for all three lists: a worded «+ Новый …» on top; a chat asks «с кем» (NewChatPicker, in main.js),
 // a character or a book asks where it comes from (by hand, a file, the assistant).
 // The chat import picker has no `accept`: Android greys out .jsonl (no MIME type there); the server checks the file.
-import { html, useRef } from "../vendor/preact-htm.mjs";
+import { html, useEffect, useRef } from "../vendor/preact-htm.mjs";
 import { LorebookShelf } from "./Lorebooks.js";
 import { GroupedItems } from "./Groups.js";
 import { IconButton } from "./Icon.js";
@@ -17,8 +17,13 @@ import { NewButton, chatFacts, lastText } from "./NewChat.js";
 export function Sidebar({ characters, chats, chatId, onOpenChat, onNewChat, onPickNewChat, onImport, onImportChat,
   onRenameChat, onExportCharacter, onEditCharacter, onDeleteChat, onDeleteCharacter, onSettings, onAssistant, onAskAssistant,
   onSearch, onHome, section, settings, onError, mode, onFold }) {
+  const asideRef = useRef(null);
   const fileInput = useRef(null);
   const chatFileInput = useRef(null);
+
+  useEffect(() => {
+    if (mode === "top" && section && asideRef.current) asideRef.current.scrollTop = 0;
+  }, [section, mode]);
 
   const pickFile = async (e) => {
     const file = e.target.files[0];
@@ -69,12 +74,12 @@ export function Sidebar({ characters, chats, chatId, onOpenChat, onNewChat, onPi
   };
 
   return html`
-    <aside class="sidebar" data-slot="sidebar" data-section=${section || ""} data-mode=${mode || "side"}>
+    <aside ref=${asideRef} class="sidebar" data-slot="sidebar" data-section=${section || ""} data-mode=${mode || "side"}>
       <div class="side-head only-wide">
         ${onFold && html`<${IconButton} icon="chevron-left" label="Свернуть меню" class="fold-menu" data-slot="fold-menu"
           onClick=${onFold} />`}
-        <button class="brand brand-home" data-slot="home-button" title="На главную: чат останется в списке"
-          aria-label="На главную" onClick=${onHome}>White House</button>
+        <${IconButton} icon="home" label="На главную" class="brand-home" data-slot="home-button"
+          title="На главную: чат останется в списке" onClick=${onHome} />
         <span class="spacer"></span>
         <${IconButton} icon="search" label="Поиск: в этом чате или во всех" data-slot="search-button" onClick=${onSearch} />
         <${IconButton} icon="wand" label="Помощник" data-slot="assistant-button" onClick=${onAssistant} />
