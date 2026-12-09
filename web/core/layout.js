@@ -17,7 +17,11 @@ function write(key, value) {
 }
 
 export const menuMode = () => (read(KEYS.mode) === "side" ? "side" : "top"); // top is the default
-export const setMenuMode = (mode) => write(KEYS.mode, mode === "side" ? "side" : "top");
+export const setMenuMode = (mode) => {
+  const next = mode === "side" ? "side" : "top";
+  if (next === "top") write(KEYS.folded, "0");
+  write(KEYS.mode, next);
+};
 export const menuFolded = () => read(KEYS.folded) === "1";
 export const setMenuFolded = (on) => write(KEYS.folded, on ? "1" : "0");
 

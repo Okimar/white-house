@@ -783,7 +783,7 @@ function App() {
   const topFolded = menuMode === "side" ? menuFolded : (menuFolded && Boolean(shown));
   return html`
     <div class="app" data-slot="app" data-chat-open=${shown ? "true" : "false"} data-sheet=${sheet ? "open" : "closed"}
-      data-menu=${menuMode} data-menu-folded=${menuFolded ? "true" : "false"}>
+      data-menu=${menuMode} data-menu-folded=${topFolded ? "true" : "false"}>
       ${!backupWarningHidden && !showSettings && html`<${BackupWarning} status=${backupStatus}
         onOpen=${() => openSettings("backups")} onClose=${() => setBackupWarningHidden(true)} />`}
       <${Sidebar} characters=${characters} chats=${chats} chatId=${chatId} section=${sheet}
@@ -805,8 +805,10 @@ function App() {
         ${menuMode === "top" && !topFolded && html`<nav class="menubar only-wide" data-slot="menubar" aria-label="Меню">
           ${shown && html`<${IconButton} icon="chevron-down" label="Свернуть меню" class="fold-menu" data-slot="fold-menu"
             onClick=${() => { setSheet(null); setMenuFolded(true); }} />`}
-          <button class="brand brand-home" data-slot="menubar-home" title="На главную: чат останется в списке"
-            aria-label="На главную" onClick=${goHome}>White House</button>
+          <button class=${"brand brand-home" + (!shown ? " is-current" : "")} data-slot="menubar-home"
+            title=${shown ? "На главную: чат останется в списке" : ""}
+            aria-label="На главную" aria-current=${!shown ? "page" : null}
+            onClick=${shown ? goHome : null}>White House</button>
           <span class="menubar-sections">
             ${SECTIONS.map(([id, icon, label]) => html`<${IconButton} key=${id} icon=${icon} label=${label}
               data-slot=${"menubar-" + id} aria-pressed=${sheet === id} aria-haspopup="true" aria-expanded=${sheet === id}

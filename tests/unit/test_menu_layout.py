@@ -81,3 +81,10 @@ def test_changes_tab_does_not_claim_deleted_conversations_lose_their_changes():
     changes = read("components/Changes.js")
     assert "удалить, её изменения" not in changes and "беседа удалена" in changes
     assert "onOpenAssistant=" in read("main.js")
+
+
+def test_top_menu_dropdowns_stay_enabled_when_side_drawer_was_folded():
+    main = read("main.js")
+    layout = read("core/layout.js")
+    assert 'data-menu-folded=${topFolded ? "true" : "false"}' in main
+    assert 'if (next === "top") write(KEYS.folded, "0")' in layout

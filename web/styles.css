@@ -1985,6 +1985,8 @@ a.button.icon-btn:hover { color: var(--fg); }
 .brand-home:hover { background: var(--raised); color: var(--fg); }
 .brand-home:active { transform: scale(0.98); background: color-mix(in srgb, var(--accent) 12%, var(--raised)); }
 .brand-home:focus-visible { outline: var(--focus-ring, 2px solid var(--accent)); outline-offset: 1px; }
+.brand-home.is-current { cursor: default; }
+.brand-home.is-current:hover, .brand-home.is-current:active { background: transparent; transform: none; }
 .home-back { flex: none; }
 .dialog-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .book-picker .pick-name, .check-grid label, .dialog label { overflow-wrap: anywhere; min-width: 0; }
