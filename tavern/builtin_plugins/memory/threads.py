@@ -446,8 +446,11 @@ async def _call_ask(client: Any, req: dict[str, Any], job: Any, budget: int, on_
 
 async def _run_chunks(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed | None,
                       messages: list[dict[str, Any]], people: list[dict[str, str]], client: Any, job: Any,
-                      budget: int, on_shrink: Any = None, *, open_only_active: bool = False) -> dict[str, int]:
+                      budget: int, on_shrink: Any = None, *, open_only_active: bool = False,
+                      chap_no: int = 0) -> dict[str, int]:
     """Process `messages` sequentially in budget-safe chunks, recursively halving any chunk that hits 400 overflow."""
+    from . import diaglog
+
     db = api.ctx.db
     path_ids = {m["id"] for m in path}
     active_budget = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
@@ -461,8 +464,17 @@ async def _run_chunks(api: Any, chat_id: str, path: list[dict[str, Any]], p: cha
     chunk_budget = max(400, int(active_budget * 0.40))
     queue = summaries._split_chunks(messages, chunk_budget)
     totals = {"new": 0, "changed": 0}
+    done_chunks = 0
     while queue:
         chunk = queue.pop(0)
+        total_est = done_chunks + 1 + len(queue)
+        if p is not None:
+            diaglog.set_activity(
+                api, chat_id, stage="threads", chapter_id=p.row["id"], chapter_no=chap_no or None,
+                chapter_title=p.row.get("title") or "",
+                detail=f"Глава {chap_no}: нити чанк {done_chunks + 1}/{total_est} (бюджет {active_budget} т.)",
+                budget=active_budget,
+            )
         req = _build_request(api, chat_id, path, p, chunk, people,
                              max_tokens=active_budget, open_only_active=open_only_active)
         try:
@@ -472,6 +484,9 @@ async def _run_chunks(api: Any, chat_id: str, path: list[dict[str, Any]], p: cha
                 mid = len(chunk) // 2
                 active_budget = max(prompts.EMERGENCY_MIN_TOKENS, active_budget // 2)
                 _note(active_budget)
+                diaglog.warn(api, "threads", "chunk_split",
+                             f"400 переполнение, делю чанк ({len(chunk)} -> {mid}+{len(chunk) - mid}), бюджет {active_budget} т.",
+                             chat_id=chat_id, chapter_id=p.row["id"] if p else "", budget=active_budget)
                 queue = [chunk[:mid], chunk[mid:], *queue]
                 continue
             raise
@@ -479,6 +494,7 @@ async def _run_chunks(api: Any, chat_id: str, path: list[dict[str, Any]], p: cha
         res = apply(db, chat_id, p, req, value, existing=existing)
         totals["new"] += res["new"]
         totals["changed"] += res["changed"]
+        done_chunks += 1
     return totals
 
 
@@ -527,12 +543,14 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
     budget = clients.input_budget("threads")
     people = people_of(api.ctx, chat_id, chosen, path, messages)
     live = [p for p in rows if p.row["state"] != "deleted"]
+    chap_no = next((i for i, p in enumerate(live, 1) if p.row["id"] == chosen.row["id"]), 0)
     job.progress(sum(1 for p in live if (runs.get(p.row["id"]) or {}).get("state") == "done"), len(live),
-                 "слово и нити")
+                 f"Гл. {chap_no} · слово и нити")
     on_shrink = (lambda b: clients.note_budget("threads", b)) if hasattr(clients, "note_budget") else None
     try:
         client = clients.get("threads")
-        await _run_chunks(api, chat_id, path, chosen, messages, people, client, job, budget, on_shrink=on_shrink)
+        await _run_chunks(api, chat_id, path, chosen, messages, people, client, job, budget,
+                          on_shrink=on_shrink, chap_no=chap_no)
     except PluginRefused as exc:
         return "blocked", None, exc.message
     except ProviderError as exc:

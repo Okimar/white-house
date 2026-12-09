@@ -78,3 +78,24 @@
 .memory-overview-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .memory-overview-head button { min-height: var(--tap); }
 .memory-overview-badges { font-size: var(--text-sm); color: var(--muted); }
+.memory-window .tabs { flex-wrap: wrap; }
+.memory-live { display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; border-radius: var(--radius-sm);
+  border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); font-size: var(--text-sm); }
+.memory-live-title { display: flex; align-items: center; gap: 6px; font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+.memory-live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none;
+  animation: memory-pulse 1.4s ease-in-out infinite; }
+@keyframes memory-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.memory-live-meta { color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.memory-chapter.working { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.memory-state.active { color: var(--accent); font-weight: 600; }
+.memory-log-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px;
+  max-height: 46vh; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 6px; }
+.memory-log-row { display: flex; flex-direction: column; gap: 2px; border-top: 1px solid var(--line); padding-top: 4px;
+  font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.memory-log-row:first-child { border-top: 0; padding-top: 0; }
+.memory-log-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.memory-log-lvl { padding: 1px 5px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+.memory-log-lvl.INFO { background: color-mix(in srgb, var(--fg) 10%, transparent); color: var(--fg); }
+.memory-log-lvl.WARN { background: color-mix(in srgb, #d99b26 22%, transparent); color: #d99b26; }
+.memory-log-lvl.ERROR { background: color-mix(in srgb, var(--danger, #c64646) 22%, transparent); color: var(--danger, #c64646); }
+.memory-log-meta { color: var(--muted); font-size: 12px; }

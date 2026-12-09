@@ -2,14 +2,52 @@
 // 4 tabs (Главы, Развитие, Слово и нити, Лица — no Документы), per-chat Provider+Model selector, honest vector count,
 // «Последний ответ: что ушло модели» diagnostics, free-form Thread kinds with one-tap status buttons, visible run errors.
 export default function setup(t) {
-  let cache = { chatId: "", view: null, state: null, job: null };
+  let cache = { chatId: "", view: null, state: null, job: null, activity: null };
   let chaptersTick = 0;
   let layersTick = 0;
   let threadsTick = 0;
   let facesTick = 0;
+  let logsTick = 0;
   let focusId = "";
   let loading = false;
   let reloadAgain = false;
+
+  async function copyText(text) {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && globalThis.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch { /* fallback below */ }
+    let field = null;
+    try {
+      field = document.createElement("textarea");
+      field.value = text;
+      field.setAttribute("readonly", "");
+      field.style.position = "fixed";
+      field.style.top = "0";
+      field.style.opacity = "0";
+      document.body.appendChild(field);
+      field.select();
+      return Boolean(document.execCommand("copy"));
+    } catch {
+      return false;
+    } finally {
+      if (field) field.remove();
+    }
+  }
+
+  function downloadText(filename, text) {
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename || "memory.log";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 
   const reload = async () => {
     const chatId = t.chatId();
@@ -193,6 +231,138 @@ export default function setup(t) {
     </div>`;
   }
 
+  function LiveActivityBanner({ ui, activity, job }) {
+    const { html, useEffect, useState } = ui;
+    const [now, setNow] = useState(Date.now());
+    const active = Boolean(activity || (job && (job.running || job.queued)));
+    useEffect(() => {
+      if (!active) return;
+      const id = setInterval(() => setNow(Date.now()), 1000);
+      return () => clearInterval(id);
+    }, [active]);
+    if (!active) return null;
+    const reqStart = activity && activity.request_started_at ? Date.parse(activity.request_started_at) : 0;
+    const stepStart = activity && activity.started_at ? Date.parse(activity.started_at) : 0;
+    const reqSec = reqStart ? Math.max(0, Math.floor((now - reqStart) / 1000)) : 0;
+    const stepSec = stepStart ? Math.max(0, Math.floor((now - stepStart) / 1000)) : 0;
+    const title = activity
+      ? `Сейчас: ${activity.stage_label || activity.stage}${activity.chapter_no ? " · Глава " + activity.chapter_no : ""}${activity.detail ? " — " + activity.detail : ""}`
+      : (job && job.queued ? "Задача в очереди на запуск…" : `Работаю в фоне${job && job.note ? ": " + job.note : "…"}`);
+    const metaParts = [];
+    if (activity && activity.model) metaParts.push(`модель: ${shortModel(activity.model)}`);
+    if (activity && activity.est_tokens) metaParts.push(`~${activity.est_tokens} т.`);
+    if (reqStart) {
+      metaParts.push(`запрос идёт ${reqSec} с${reqSec >= 30 ? " (ждём ответ провайдера…)" : ""}`);
+    } else if (stepStart) {
+      metaParts.push(`идёт ${stepSec} с`);
+    }
+    return html`<div class="memory-live" data-slot="memory-live-activity" role="status">
+      <div class="memory-live-title"><span class="memory-live-dot" aria-hidden="true"></span><span>${title}</span></div>
+      ${metaParts.length > 0 && html`<div class="memory-live-meta">${metaParts.join(" · ")}</div>`}
+    </div>`;
+  }
+
+  function LogsTab({ ui, chatId, tick, activity, job }) {
+    const { html, useState, useEffect, Select } = ui;
+    const [data, setData] = useState(null);
+    const [error, setError] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [all, setAll] = useState(false);
+    const [level, setLevel] = useState("");
+
+    const load = async () => {
+      try {
+        const got = await t.call("logs", { chat_id: chatId, all, level, limit: 250 });
+        setData(got);
+        setError("");
+      } catch (e) {
+        setError(e.message);
+      }
+    };
+    useEffect(() => { load(); }, [chatId, tick, all, level]);
+
+    const copyReport = async () => {
+      setBusy(true);
+      try {
+        const res = await t.call("logs_export", { chat_id: chatId, all, limit: 400 });
+        const ok = await copyText(res.text || "");
+        ui.toast(ok ? "Лог скопирован — можно вставить в чат" : "Не удалось скопировать, используйте «Скачать .log»", ok ? undefined : "error");
+      } catch (e) {
+        ui.toast(e.message, "error");
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const downloadReport = async () => {
+      setBusy(true);
+      try {
+        const res = await t.call("logs_export", { chat_id: chatId, all, limit: 400 });
+        downloadText(res.filename, res.text || "");
+        ui.toast("Файл лога сохранён");
+      } catch (e) {
+        ui.toast(e.message, "error");
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const clearLogs = async () => {
+      const ok = await ui.ask(all ? "Очистить все логи Память++?" : "Очистить логи этого чата?", { ok: "Очистить", danger: true });
+      if (!ok) return;
+      setBusy(true);
+      try {
+        await t.call("logs_clear", { chat_id: chatId, all });
+        await load();
+        ui.toast("Логи очищены");
+      } catch (e) {
+        ui.toast(e.message, "error");
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    if (!data) return html`<p class="muted" role=${error ? "alert" : "status"}>${error || "Загрузка логов…"}</p>`;
+    return html`<div class="memory-chapters" data-slot="memory-logs">
+      <${LiveActivityBanner} ui=${ui} activity=${activity || data.activity} job=${job} />
+      <div class="memory-toolbar">
+        <button type="button" disabled=${busy} onClick=${copyReport}>Копировать лог</button>
+        <button type="button" disabled=${busy} onClick=${downloadReport}>Скачать .log</button>
+        <button type="button" disabled=${busy} onClick=${load}>Обновить</button>
+        <button type="button" class="danger-text" disabled=${busy} onClick=${clearLogs}>Очистить</button>
+      </div>
+      <div class="memory-filter">
+        <${Select} value=${all ? "all" : "chat"} onChange=${(e) => setAll(e.target.value === "all")} aria-label="Область логов">
+          <option value="chat">Этот чат</option>
+          <option value="all">Все чаты</option>
+        <//>
+        <${Select} value=${level} onChange=${(e) => setLevel(e.target.value)} aria-label="Уровень логов">
+          <option value="">Все события</option>
+          <option value="WARN">Ошибки и предупреждения</option>
+          <option value="ERROR">Только ошибки</option>
+        <//>
+      </div>
+      ${data.log_path && html`<p class="muted memory-hint">Файл на диске: <code>${data.log_path}</code></p>`}
+      ${data.entries.length === 0
+        ? html`<p class="muted">Записей пока нет. Они появятся при запуске разбора, пересказа или обращении к модели.</p>`
+        : html`<ul class="memory-log-list">
+          ${data.entries.map((e, idx) => {
+            const tm = String(e.ts || "").slice(11, 19);
+            const kv = e.data ? Object.entries(e.data).map(([k, v]) => `${k}=${v}`).join(" · ") : "";
+            return html`<li key=${e.ts + ":" + idx} class="memory-log-row">
+              <div class="memory-log-head">
+                <span class=${"memory-log-lvl " + (e.level || "INFO")}>${e.level || "INFO"}</span>
+                <span class="muted">${tm}</span>
+                <strong>${e.stage}${e.event ? "/" + e.event : ""}</strong>
+              </div>
+              <div>${e.msg}</div>
+              ${kv && html`<div class="memory-log-meta">${kv}</div>`}
+            </li>`;
+          })}
+        </ul>`}
+    </div>`;
+  }
+
   function MemoryBoard({ ui, chatId, embedded = false, onCloseWindow }) {
     const { html, useState, useEffect } = ui;
     const [tab, setTab] = useState("chapters");
@@ -274,6 +444,7 @@ export default function setup(t) {
     };
     const refreshBoard = () => { setTick((x) => x + 1); loadBoard(); if (!embedded) reload(); };
     const job = state && state.job;
+    const activity = (state && state.activity) || (view && view.activity) || (!embedded && mine() ? cache.activity : null);
     return html`<div class="memory-window" data-slot="memory-window">
       <div class="memory-head-row">
         <label class="memory-switch"><input type="checkbox" checked=${!!(state && state.enabled)} disabled=${busy || !state}
@@ -285,11 +456,13 @@ export default function setup(t) {
         : describe(state, job)}</p>
       ${state && state.last_inject && html`<${LastInjectCard} ui=${ui} diag=${state.last_inject} />`}
       ${state && html`<${Bulk} ui=${ui} chatId=${chatId} state=${state} busy=${busy} setBusy=${setBusy} onDone=${refreshBoard} />`}
+      <${LiveActivityBanner} ui=${ui} activity=${activity} job=${job} />
       <div class="tabs" role="tablist">
         <button role="tab" aria-selected=${tab === "chapters"} onClick=${() => setTab("chapters")}>Главы</button>
         <button role="tab" aria-selected=${tab === "layers"} onClick=${() => setTab("layers")}>Развитие</button>
         <button role="tab" aria-selected=${tab === "threads"} onClick=${() => setTab("threads")}>Слово и нити</button>
         <button role="tab" aria-selected=${tab === "faces"} onClick=${() => setTab("faces")}>Лица</button>
+        <button role="tab" aria-selected=${tab === "logs"} onClick=${() => setTab("logs")}>Логи</button>
       </div>
       ${localError && !view && html`<p class="muted" role="alert">${localError}</p>`}
       ${view && tab === "chapters" && html`<${Chapters} ui=${ui} chatId=${chatId} view=${view} open=${open} setOpen=${setOpen} busy=${busy} call=${call} />`}
@@ -298,6 +471,7 @@ export default function setup(t) {
         onCloseWindow=${onCloseWindow} refreshBoard=${refreshBoard} />`}
       ${tab === "faces" && html`<${Faces} ui=${ui} chatId=${chatId} tick=${facesTick + tick} embedded=${embedded}
         onCloseWindow=${onCloseWindow} refreshBoard=${refreshBoard} />`}
+      ${tab === "logs" && html`<${LogsTab} ui=${ui} chatId=${chatId} tick=${logsTick + tick} activity=${activity} job=${job} />`}
     </div>`;
   }
 
@@ -1027,20 +1201,23 @@ export default function setup(t) {
       setBusy(true);
       try {
         setInfo(await t.call("bulk_stop", { chat_id: chatId }));
-        ui.toast("Разбор остановлен");
+        ui.toast("Остановлено, очередь очищена");
         if (onDone) onDone();
       } catch (e) { ui.toast(e.message, "error"); } finally { setBusy(false); }
     };
     const bulkOn = Boolean(info && info.on);
+    const jobRunning = Boolean(job && (job.running || job.queued));
+    const queuedCount = (state && state.queued_count) || (info && info.queued_count) || 0;
+    const canStop = bulkOn || jobRunning || queuedCount > 0;
     const stepsText = info && Array.isArray(info.steps) && info.steps.length
       ? info.steps.map((s) => `${s.name}: ${s.done}/${s.total}`).join(" · ")
       : "";
     const spentText = info && info.spent && info.spent.text ? info.spent.text : "";
-    if (!state.enabled && !bulkOn) return null;
-    if (bulkOn) {
+    if (!state.enabled && !canStop) return null;
+    if (canStop) {
       return html`<div class="memory-bulk" data-slot="memory-bulk">
-        <button disabled=${busy} onClick=${stop}>Остановить разбор</button>
-        <p class="muted memory-hint">${stepsText || "Идёт разбор чата…"}${info.failed ? ` (с ошибкой: ${info.failed})` : ""}${spentText ? " · " + spentText : ""}.</p>
+        <button disabled=${busy} onClick=${stop}>${bulkOn ? "Остановить разбор" : "Остановить и очистить очередь"}</button>
+        <p class="muted memory-hint">${stepsText || "Идёт обработка…"}${queuedCount ? ` · в очереди: ${queuedCount}` : ""}${info && info.failed ? ` (с ошибкой: ${info.failed})` : ""}${spentText ? " · " + spentText : ""}.</p>
       </div>`;
     }
     return html`<div class="memory-bulk" data-slot="memory-bulk">
@@ -1083,11 +1260,11 @@ export default function setup(t) {
       <${Members} ui=${ui} chatId=${chatId} view=${view} busy=${busy} />
       ${view.chapters.length === 0 && html`<p class="muted">Глав пока нет. Сообщений без главы: ${view.open.count}.</p>`}
       <ul class="memory-list">
-        ${view.chapters.map((c) => html`<li key=${c.id} class=${"memory-chapter " + c.state} data-state=${c.state}>
+        ${view.chapters.map((c) => html`<li key=${c.id} class=${"memory-chapter " + c.state + (c.active ? " working" : "")} data-state=${c.state}>
           <button class="memory-row" aria-expanded=${open === c.id} onClick=${() => setOpen(open === c.id ? "" : c.id)}>
             <span class="memory-row-main"><strong>${c.number ? "Глава " + c.number : "Глава (удалена)"}</strong>
               <span class="muted"> · №${c.first_no}–№${c.last_no}${c.title ? " · " + c.title : ""}</span></span>
-            ${(c.queued || chip[c.state] || c.locked) && html`<span class="memory-state">${c.locked ? "🔒 " : ""}${c.queued ? "в очереди…" : (chip[c.state] || "")}</span>`}
+            ${(c.active || c.queued || chip[c.state] || c.locked) && html`<span class=${"memory-state" + (c.active ? " active" : "")}>${c.locked ? "🔒 " : ""}${c.active ? "⏳ в работе…" : c.queued ? `в очереди (#${c.queue_pos || 1})` : (chip[c.state] || "")}</span>`}
           </button>
           ${open === c.id && html`<div class="memory-sheet">
             <p class="muted">${c.count} сообщений. Граница: ${c.reason || "—"}${c.by === "hand" ? " (вручную)" : c.by === "model" ? " (модель)" : ""}.</p>
@@ -1322,6 +1499,16 @@ export default function setup(t) {
   t.on("chat", () => { cache = { chatId: "", view: null, state: null, job: null }; reload(); });
   t.on("message", () => { setTimeout(reload, 2500); });
   t.onNotice("chapters", () => { chaptersTick += 1; reload(); });
+  t.onNotice("activity", (data) => {
+    if (data && data.chat_id === t.chatId()) {
+      cache = { ...cache, activity: data.activity || null };
+      if (cache.state) cache = { ...cache, state: { ...cache.state, activity: data.activity || null } };
+      if (cache.view) cache = { ...cache, view: { ...cache.view, activity: data.activity || null } };
+    }
+    chaptersTick += 1;
+    t.refresh();
+  });
+  t.onNotice("log", () => { logsTick += 1; t.refresh(); });
   t.onNotice("layers", (data) => {
     if (!data || data.chat_id === t.chatId()) { layersTick += 1; t.refresh(); }
   });

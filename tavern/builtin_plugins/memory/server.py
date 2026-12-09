@@ -15,7 +15,7 @@ from tavern.core.background import JobGaveUp
 from tavern.errors import AppError
 from tavern.services import cast
 
-from . import actions, bulk, catalog, chapters, faces, inject, layers, pieces, recall, store, threads, transfer, work
+from . import actions, bulk, catalog, chapters, diaglog, faces, inject, layers, pieces, recall, store, threads, transfer, work
 
 WAKE_DELAY = 2.0
 RATE_RETRY = 120.0
@@ -177,6 +177,8 @@ def setup(api: Any) -> None:
             "chat_model": {"connection_id": cm["connection_id"], "model": cm["model"]},
             "global_model": {"connection_id": cm["global_connection_id"], "model": cm["global_model"]},
             "models_allowed": _models_allowed(),
+            "activity": diaglog.get_activity(chat_id),
+            "queued_count": len(api.storage(chat_id).get("force", []) or []),
         }
 
     def view(payload: dict[str, Any]) -> dict[str, Any]:
@@ -187,6 +189,8 @@ def setup(api: Any) -> None:
         rows = chapters.placed(store.chapter_rows(db, chat_id), path)
         sums = store.current_summaries(db, chat_id)
         forced = set(api.storage(chat_id).get("force", []))
+        activity = diaglog.get_activity(chat_id)
+        active_id = str(activity.get("chapter_id") or "") if activity else ""
         ver_counts = {
             r["target"]: int(r["n"])
             for r in db.fetchall(
@@ -194,12 +198,16 @@ def setup(api: Any) -> None:
                 (chat_id,),
             )
         }
-        out, number = [], 0
+        out, number, q_pos = [], 0, 0
         for p in rows:
             span = chapters.eligible_in(path, p.lo, p.hi)
             if p.row["state"] != "deleted":
                 number += 1
             first = span[0] if span else path[p.lo]
+            is_active = bool(active_id and p.row["id"] == active_id)
+            is_queued = p.row["id"] in forced and not is_active
+            if is_queued:
+                q_pos += 1
             out.append({
                 "id": p.row["id"],
                 "number": number if p.row["state"] != "deleted" else None,
@@ -220,7 +228,9 @@ def setup(api: Any) -> None:
                 "locked": bool((sums.get(p.row["id"]) or {}).get("locked")),
                 "error": p.row.get("error") or "",
                 "tries": p.row.get("tries") or 0,
-                "queued": p.row["id"] in forced,
+                "active": is_active,
+                "queued": is_queued,
+                "queue_pos": q_pos if is_queued else 0,
                 "versions_count": ver_counts.get(p.row["id"], 0),
             })
         open_part = [m for m in path[chapters.open_start(rows):] if pieces.eligible(m)]
@@ -231,6 +241,7 @@ def setup(api: Any) -> None:
             "undo": chapters.undo_label(api.storage(chat_id)),
             "enabled": store.is_enabled(db, chat_id),
             "job": api.job_status(f"chat:{chat_id}"),
+            "activity": activity,
             "plot": plot_view(chat_id, path),
             "summaries_on": bool(api.settings.get("summaries")),
             "plot_on": bool(api.settings.get("plot")),
@@ -321,8 +332,9 @@ def setup(api: Any) -> None:
 
     def resummarize(payload: dict[str, Any]) -> dict[str, Any]:
         chat_id = on_chat(payload)
-        actions.ask_resummarize(db, chat_id, api.ctx.chats.active_path(chat_id), _text(payload, "chapter_id"),
-                                api.storage(chat_id))
+        cid = _text(payload, "chapter_id")
+        actions.ask_resummarize(db, chat_id, api.ctx.chats.active_path(chat_id), cid, api.storage(chat_id))
+        diaglog.info(api, "action", "resummarize", "Запрошен повторный пересказ главы", chat_id=chat_id, chapter_id=cid)
         wake(chat_id, delay=0.1)
         api.notify("chapters", chat_id=chat_id)
         return {"queued": 1, "warning": _model_warning(chat_id), **view(payload)}
@@ -332,6 +344,8 @@ def setup(api: Any) -> None:
         path = api.ctx.chats.active_path(chat_id)
         chapters.refresh(db, chat_id, path)
         count = actions.ask_resummarize_all(db, chat_id, path, api.storage(chat_id))
+        diaglog.info(api, "action", "resummarize_all", f"Запрошен пересказ всех глав ({count})",
+                     chat_id=chat_id, queued=count)
         wake(chat_id, delay=0.1)
         api.notify("chapters", chat_id=chat_id)
         return {"queued": count, "warning": _model_warning(chat_id), **view(payload)}
@@ -532,6 +546,8 @@ def setup(api: Any) -> None:
         if not api.ctx.chats.active_path(chat_id):
             raise AppError("В чате ещё нет сообщений", code="memory_empty", status=409)
         found = bulk.start(api, chat_id)
+        diaglog.info(api, "action", "bulk_start", f"Запущен разбор всего чата (запросов: {found.get('requests', 0)})",
+                     chat_id=chat_id, requests=found.get("requests", 0))
         wake(chat_id, delay=0.1)
         api.notify("chapters", chat_id=chat_id)
         return {"estimate": found, "warning": _model_warning(chat_id) if found["requests"] else "",
@@ -540,13 +556,55 @@ def setup(api: Any) -> None:
     def bulk_stop(payload: dict[str, Any]) -> dict[str, Any]:
         chat_id = _chat_id(payload)
         bulk.stop(api, chat_id)
+        storage = api.storage(chat_id)
+        cleared_force = len(storage.get("force", []) or [])
+        storage.set("force", [])
+        storage.set("plot_force", False)
+        timer = timers.pop(chat_id, None)
+        if timer is not None:
+            timer.cancel()
         api.ctx.jobs.cancel(api.id, f"chat:{chat_id}")
-        return bulk.state(api, chat_id)
+        diaglog.clear_activity(api, chat_id)
+        diaglog.info(api, "action", "stop",
+                     f"Остановлено пользователем (сброшено из очереди: {cleared_force})",
+                     chat_id=chat_id, cleared_force=cleared_force)
+        api.notify("chapters", chat_id=chat_id)
+        return {"stopped": True, "cleared_force": cleared_force, **bulk.state(api, chat_id)}
+
+    def logs_view(payload: dict[str, Any]) -> dict[str, Any]:
+        chat_id = str(payload.get("chat_id") or "")
+        all_chats = bool(payload.get("all"))
+        level = str(payload.get("level") or "")
+        limit = int(payload.get("limit") or 200)
+        entries = diaglog.list_entries(api, chat_id=chat_id, all_chats=all_chats, level=level, limit=limit)
+        return {
+            "entries": list(reversed(entries)),
+            "activity": diaglog.get_activity(chat_id) if chat_id else None,
+            "log_path": str(diaglog.log_file(api) or ""),
+            "error_count": sum(1 for e in entries if e.get("level") == "ERROR"),
+        }
+
+    def logs_export(payload: dict[str, Any]) -> dict[str, Any]:
+        chat_id = str(payload.get("chat_id") or "")
+        all_chats = bool(payload.get("all"))
+        limit = int(payload.get("limit") or 400)
+        text = diaglog.format_report(api, chat_id=chat_id, all_chats=all_chats, limit=limit)
+        suffix = chat_id[:8] if chat_id and not all_chats else "all"
+        return {"text": text, "filename": f"memory-log-{suffix}.log", "log_path": str(diaglog.log_file(api) or "")}
+
+    def logs_clear(payload: dict[str, Any]) -> dict[str, Any]:
+        chat_id = str(payload.get("chat_id") or "")
+        all_chats = bool(payload.get("all"))
+        cleared = diaglog.clear(api, chat_id=chat_id, all_chats=all_chats)
+        return {"cleared": cleared}
 
     reg("bulk_estimate", bulk_estimate)
     reg("bulk_start", bulk_start)
     reg("bulk_stop", bulk_stop)
     reg("bulk_state", lambda p: bulk.state(api, _chat_id(p)))
+    reg("logs", logs_view)
+    reg("logs_export", logs_export)
+    reg("logs_clear", logs_clear)
 
     def resume() -> None:
         timers.pop("resume", None)

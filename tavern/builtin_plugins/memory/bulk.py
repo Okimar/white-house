@@ -231,7 +231,8 @@ def state(api: Any, chat_id: str) -> dict[str, Any]:
     out: dict[str, Any] = {"on": bool(mark.get("on")), "finished": bool(mark.get("finished")),
                            "started": mark.get("started", ""), "estimate": (mark.get("estimate") or {}).get("price_text", ""),
                            "steps": [{"step": k, "name": STEP_NAMES[k], "done": g, "total": t} for k, (g, t) in done.items()],
-                           "left": left, "failed": failed, "job": job}
+                           "left": left, "failed": failed, "job": job,
+                           "queued_count": len(api.storage(chat_id).get("force", []) or [])}
     if mark.get("started"):
         spent = spent_since(api, chat_id, mark["started"])
         out["spent"] = {**spent, "text": money_text(api.ctx, spent["cost"])}

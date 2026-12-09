@@ -146,7 +146,8 @@ def _split_chunks(messages: list[dict[str, Any]], chunk_budget: int) -> list[lis
 
 async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, previous: str, target: int,
                     *, budget: int = prompts.MAX_INPUT_TOKENS,
-                    on_shrink: Callable[[int], None] | None = None) -> dict[str, str]:
+                    on_shrink: Callable[[int], None] | None = None,
+                    on_progress: Callable[[str], None] | None = None) -> dict[str, str]:
     """One chapter's summary: {"title", "gist", "summary"}. Uses chunked map-reduce for long chapters or 400 overflows."""
     messages = chapter_messages(path, p)
     effective = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
@@ -155,6 +156,8 @@ async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, pr
     def _note_shrink(new_b: int) -> None:
         nonlocal effective
         effective = min(effective, new_b)
+        if on_progress is not None:
+            on_progress(f"сжатие бюджета до {new_b} т.")
         if on_shrink is not None:
             on_shrink(new_b)
 
@@ -191,6 +194,8 @@ async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, pr
     while queue:
         chunk = queue.pop(0)
         total_est = done_idx + 1 + len(queue)
+        if on_progress is not None:
+            on_progress(f"чанк {done_idx + 1}/{total_est} (бюджет {effective} т.)")
         try:
             val = await ask_with_shrink(
                 llm,
@@ -209,6 +214,8 @@ async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, pr
         notes.append(str(val["notes"]).strip())
         done_idx += 1
 
+    if on_progress is not None:
+        on_progress(f"склейка {len(notes)} чанков")
     merged = await ask_with_shrink(
         llm,
         lambda note, b: prompts.merge_chunk_summaries_messages(notes, previous, target, note, max_tokens=b),

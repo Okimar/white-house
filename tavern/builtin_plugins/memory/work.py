@@ -19,18 +19,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from array import array
 from datetime import datetime, timezone
 from typing import Any
 
-from tavern.core.llm import StructuredOutputError
+from tavern.core.llm import StructuredOutputError, is_context_overflow
+from tavern.core.prompt import estimate_tokens
 from tavern.errors import AppError, NotFound
 from tavern.plugins.manager import PluginRefused
 from tavern.providers.base import ProviderError
 from tavern.services import cast, embeddings, lorebooks
 from tavern.util.ids import now_iso
 
-from . import borders, chapters, faces, layers, pieces, prompts, store, summaries, threads
+from . import borders, chapters, diaglog, faces, layers, pieces, prompts, store, summaries, threads
 
 log = logging.getLogger(__name__)
 
@@ -134,6 +136,70 @@ def models_allowed(api: Any) -> bool:
 _LEARNED_CAP: dict[tuple[str, str], int] = {}
 
 
+class _LoggedLLM:
+    """Thin proxy around `LLMClient` that times and logs every Memory++ model call & updates live activity."""
+
+    def __init__(self, inner: Any, api: Any, chat_id: str | None, role: str, model: str, connection: str) -> None:
+        self._inner = inner
+        self._api = api
+        self._chat_id = chat_id or ""
+        self._role = role
+        self._model = model
+        self._connection = connection
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def _timed(self, method_name: str, messages: Any, *args: Any, **kwargs: Any) -> Any:
+        est = sum(estimate_tokens(getattr(m, "content", "")) for m in (messages or []))
+        if self._chat_id:
+            diaglog.set_activity(
+                self._api, self._chat_id, model=self._model, connection=self._connection,
+                est_tokens=est, request_started_at=now_iso(), only_if_active=True,
+            )
+        diaglog.info(
+            self._api, "llm", "req", f"Запрос к модели ({self._role})",
+            chat_id=self._chat_id, role=self._role, model=self._model, connection=self._connection,
+            messages=len(messages or []), est_tokens=est,
+        )
+        t0 = time.monotonic()
+        try:
+            res = await getattr(self._inner, method_name)(messages, *args, **kwargs)
+        except asyncio.CancelledError:
+            ms = int((time.monotonic() - t0) * 1000)
+            if self._chat_id:
+                diaglog.set_activity(self._api, self._chat_id, clear_request=True, only_if_active=True)
+            diaglog.warn(self._api, "llm", "cancelled", f"Запрос отменён ({self._role})",
+                         chat_id=self._chat_id, role=self._role, model=self._model, duration_ms=ms)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            ms = int((time.monotonic() - t0) * 1000)
+            if self._chat_id:
+                diaglog.set_activity(self._api, self._chat_id, clear_request=True, only_if_active=True)
+            err_text = summaries.failure_text(exc)
+            diaglog.error(
+                self._api, "llm", "err", f"Ошибка модели ({self._role}): {err_text}",
+                chat_id=self._chat_id, role=self._role, model=self._model, duration_ms=ms, est_tokens=est,
+                status=getattr(exc, "upstream_status", None), reason=getattr(exc, "reason", ""),
+                overflow=is_context_overflow(exc), error=err_text,
+            )
+            raise
+        ms = int((time.monotonic() - t0) * 1000)
+        if self._chat_id:
+            diaglog.set_activity(self._api, self._chat_id, clear_request=True, only_if_active=True)
+        diaglog.info(
+            self._api, "llm", "ok", f"Ответ модели получен ({self._role})",
+            chat_id=self._chat_id, role=self._role, model=self._model, duration_ms=ms, est_tokens=est,
+        )
+        return res
+
+    async def generate_json(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
+        return await self._timed("generate_json", messages, *args, **kwargs)
+
+    async def generate(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
+        return await self._timed("generate", messages, *args, **kwargs)
+
+
 class Clients:
     """The run's model clients, one per (connection, model), with per-chat override & adaptive input budget."""
 
@@ -170,6 +236,11 @@ class Clients:
         safe = max(prompts.EMERGENCY_MIN_TOKENS, int(safe_budget))
         prev = _LEARNED_CAP.get(key)
         _LEARNED_CAP[key] = min(prev, safe) if prev is not None else safe
+        if prev is None or safe < prev:
+            diaglog.warn(
+                self.api, "llm", "cap_learned", f"Запомнен безопасный лимит входа: {safe} т. ({role})",
+                chat_id=self.chat_id or "", role=role, budget=safe, model=key[1],
+            )
 
     def get(self, role: str) -> Any:
         key = self.which(role)
@@ -182,10 +253,15 @@ class Clients:
             defaults: dict[str, Any] = {}
             if info.get("kind") == "anthropic" and not info.get("max_tokens"):
                 defaults["max_tokens"] = 2048
-            self._made[key] = self.api.llm(
+            inner = self.api.llm(
                 connection_id=key[0], model=key[1], chat_id=self.chat_id,
                 background=self.background, on_wait=waiting if self.job is not None else None,
                 defaults=defaults or None,
+            )
+            self._made[key] = _LoggedLLM(
+                inner, self.api, self.chat_id, role,
+                key[1] or str(info.get("model") or ""),
+                str(info.get("name") or key[0] or "default"),
             )
         return self._made[key]
 
@@ -273,36 +349,65 @@ async def summary_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: 
             storage.set("force", [])
         return "idle", wait, ""
     row = chosen.row
+    chap_no = next((i for i, p in enumerate(live, 1) if p.row["id"] == row["id"]), 0)
+    done_n = sum(1 for p in live if p.row["id"] in sums)
     digest = chapters.content_hash(path[chosen.lo:chosen.hi + 1])
     previous = summaries.previous_summary(rows, sums, chosen)
     target = int(settings["summary_tokens"])
     budget = clients.input_budget("summary")
+    diaglog.set_activity(
+        api, chat_id, stage="summary", chapter_id=row["id"], chapter_no=chap_no,
+        chapter_title=row.get("title") or "", detail=f"Глава {chap_no}: пересказ (бюджет {budget} т.)", budget=budget,
+    )
+    job.progress(done_n, len(live), f"Гл. {chap_no} · пересказ")
+    diaglog.info(api, "summary", "start", f"Начат пересказ главы {chap_no}",
+                 chat_id=chat_id, chapter_id=row["id"], chapter_no=chap_no, budget=budget)
+
+    def _on_progress(detail: str) -> None:
+        diaglog.set_activity(api, chat_id, stage="summary", chapter_id=row["id"], chapter_no=chap_no, detail=detail)
+        job.progress(done_n, len(live), f"Гл. {chap_no} · {detail}")
+        diaglog.info(api, "summary", "progress", f"Глава {chap_no}: {detail}",
+                     chat_id=chat_id, chapter_id=row["id"], chapter_no=chap_no)
+
     try:
         client = clients.get("summary")
         on_shrink = lambda b: clients.note_budget("summary", b)
         try:
             result = await job.step(lambda: summaries.summarize(
-                client, path, chosen, previous, target, budget=budget, on_shrink=on_shrink))
+                client, path, chosen, previous, target, budget=budget, on_shrink=on_shrink, on_progress=_on_progress))
         except TypeError:  # tests monkeypatching `summaries.summarize` with older signature
             try:
                 result = await job.step(lambda: summaries.summarize(client, path, chosen, previous, target, budget=budget))
             except TypeError:
                 result = await job.step(lambda: summaries.summarize(client, path, chosen, previous, target))
     except PluginRefused as exc:
+        if forced:
+            storage.set("force", [])
+        diaglog.warn(api, "summary", "blocked", exc.message, chat_id=chat_id, chapter_id=row["id"], chapter_no=chap_no)
         api.notify("chapters", chat_id=chat_id)
         return "blocked", wait, exc.message
     except ProviderError as exc:
         if exc.upstream_status == 429:
+            diaglog.warn(api, "summary", "rate_limit", f"429 лимит запросов на главе {chap_no}, жду",
+                         chat_id=chat_id, chapter_id=row["id"], chapter_no=chap_no)
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", wait, ""
         res = _failed(ctx, storage, forced, row, exc, wait)
+        diaglog.error(api, "summary", "fail", f"Глава {chap_no}: {summaries.failure_text(exc)}",
+                      chat_id=chat_id, chapter_id=row["id"], chapter_no=chap_no, error=summaries.failure_text(exc))
         api.notify("chapters", chat_id=chat_id)
         return res
     except AppError as exc:
         if exc.code == "no_connection":
+            if forced:
+                storage.set("force", [])
+            diaglog.warn(api, "summary", "blocked", "нет подключения к модели для пересказов",
+                         chat_id=chat_id, chapter_id=row["id"], chapter_no=chap_no)
             api.notify("chapters", chat_id=chat_id)
             return "blocked", wait, "нет подключения к модели для пересказов"
         res = _failed(ctx, storage, forced, row, exc, wait)
+        diaglog.error(api, "summary", "fail", f"Глава {chap_no}: {summaries.failure_text(exc)}",
+                      chat_id=chat_id, chapter_id=row["id"], chapter_no=chap_no, error=summaries.failure_text(exc))
         api.notify("chapters", chat_id=chat_id)
         return res
     store.put_summary(ctx.db, chat_id, row["id"], result["summary"], digest, by="auto")
@@ -313,6 +418,8 @@ async def summary_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: 
                                  "updated_at": now_iso()}])
     if row["id"] in forced:
         storage.set("force", [i for i in forced if i != row["id"]])
+    diaglog.info(api, "summary", "ok", f"Пересказ главы {chap_no} готов: {title}",
+                 chat_id=chat_id, chapter_id=row["id"], chapter_no=chap_no)
     api.notify("chapters", chat_id=chat_id)
     return "done", wait, ""
 
@@ -388,18 +495,67 @@ async def run(api: Any, chat_id: str, job: Any, cache: store.VectorCache | None 
     note = ""
     embed_failed = False
     retry: float | None = None
-    while not job.stopped:
-        if not store.is_enabled(ctx.db, chat_id):
-            return None
-        try:
-            ctx.chats.get_chat(chat_id)
-        except NotFound:
-            return None
-        path = ctx.chats.active_path(chat_id)
-        specs = await asyncio.to_thread(pieces.specs, path)
-        store.sync(ctx.db, chat_id, specs, {m["id"] for m in path})
-        chapters.refresh(ctx.db, chat_id, path)
-        if api.storage(chat_id).get("force"):
+    diaglog.info(api, "job", "start", "Фоновая задача памяти запущена", chat_id=chat_id)
+    try:
+        while not job.stopped:
+            if not store.is_enabled(ctx.db, chat_id):
+                return None
+            try:
+                ctx.chats.get_chat(chat_id)
+            except NotFound:
+                return None
+            path = ctx.chats.active_path(chat_id)
+            specs = await asyncio.to_thread(pieces.specs, path)
+            store.sync(ctx.db, chat_id, specs, {m["id"] for m in path})
+            chapters.refresh(ctx.db, chat_id, path)
+            if api.storage(chat_id).get("force"):
+                outcome, wait, step_note = await summary_step(api, chat_id, path, job, clients)
+                if wait is not None:
+                    retry = wait if retry is None else min(retry, wait)
+                if outcome in ("done", "rate"):
+                    continue
+                if outcome == "blocked":
+                    note = step_note or note
+                    job.progress(0, 0, note)
+                    return retry
+            model = api.vectors_model()
+            total, todo = 0, []
+            if model and not embed_failed:
+                todo, total = todo_list(ctx.db, chat_id, path, model,
+                                        threads.vector_items(api, chat_id, path) + faces.vector_items(api, chat_id))
+            if todo:
+                batch = embeddings.batches(todo)[0]
+                texts = [text for _, text, _ in batch]
+                diaglog.set_activity(api, chat_id, stage="vectors",
+                                     detail=f"векторизация {total - len(todo)}/{total} (пакет {len(batch)})")
+                try:
+                    vectors = await job.step(lambda: api.embed(texts, chat_id=chat_id))
+                except ProviderError as exc:
+                    if exc.upstream_status == 429:
+                        await job.rate_wait(embeddings.RATE_WAIT)
+                        continue
+                    embed_failed = True
+                    note = f"векторы: {summaries.failure_text(exc)}"
+                    diaglog.warn(api, "vectors", "fail", note, chat_id=chat_id)
+                except AppError as exc:
+                    embed_failed = True
+                    note = f"векторы: {summaries.failure_text(exc)}"
+                    diaglog.warn(api, "vectors", "fail", note, chat_id=chat_id)
+                else:
+                    if len(vectors) != len(batch):
+                        embed_failed = True
+                        note = "векторы: сервис вернул меньше векторов"
+                        diaglog.warn(api, "vectors", "fail", note, chat_id=chat_id)
+                    else:
+                        store.save_vectors(ctx.db, chat_id, model, [(piece_id, digest, vector)
+                                                                    for (piece_id, _, digest), vector in zip(batch, vectors)])
+                        job.progress(total - len(todo) + len(batch), total, "")
+                        continue
+            made, step_note = await close_chapter(api, chat_id, path, cache, job, model, clients)
+            note = step_note or note
+            if made:
+                job.progress(total, total, "главы")
+                continue
             outcome, wait, step_note = await summary_step(api, chat_id, path, job, clients)
             if wait is not None:
                 retry = wait if retry is None else min(retry, wait)
@@ -407,72 +563,36 @@ async def run(api: Any, chat_id: str, job: Any, cache: store.VectorCache | None 
                 continue
             if outcome == "blocked":
                 note = step_note or note
-                job.progress(0, 0, note)
-                return retry
-        model = api.vectors_model()
-        total, todo = 0, []
-        if model and not embed_failed:
-            todo, total = todo_list(ctx.db, chat_id, path, model,
-                                    threads.vector_items(api, chat_id, path) + faces.vector_items(api, chat_id))
-        if todo:
-            batch = embeddings.batches(todo)[0]
-            texts = [text for _, text, _ in batch]
-            try:
-                vectors = await job.step(lambda: api.embed(texts, chat_id=chat_id))
-            except ProviderError as exc:
-                if exc.upstream_status == 429:
-                    await job.rate_wait(embeddings.RATE_WAIT)
-                    continue
-                embed_failed = True
-                note = f"векторы: {summaries.failure_text(exc)}"
-            except AppError as exc:
-                embed_failed = True
-                note = f"векторы: {summaries.failure_text(exc)}"
             else:
-                if len(vectors) != len(batch):
-                    embed_failed = True
-                    note = "векторы: сервис вернул меньше векторов"
-                else:
-                    store.save_vectors(ctx.db, chat_id, model, [(piece_id, digest, vector)
-                                                                for (piece_id, _, digest), vector in zip(batch, vectors)])
-                    job.progress(total - len(todo) + len(batch), total, "")
+                outcome, step_note = await plot_step(api, chat_id, path, job, clients)
+                if outcome in ("done", "rate"):
                     continue
-        made, step_note = await close_chapter(api, chat_id, path, cache, job, model, clients)
-        note = step_note or note
-        if made:
-            job.progress(total, total, "главы")
-            continue
-        outcome, wait, step_note = await summary_step(api, chat_id, path, job, clients)
-        if wait is not None:
-            retry = wait if retry is None else min(retry, wait)
-        if outcome in ("done", "rate"):
-            continue
-        if outcome == "blocked":
-            note = step_note or note
-        else:
-            outcome, step_note = await plot_step(api, chat_id, path, job, clients)
-            if outcome in ("done", "rate"):
-                continue
-            note = step_note or note
-            outcome, wait, step_note = await faces.step(api, chat_id, path, job, clients,
-                                                        lambda: member_stems(api, chat_id))
-            if wait is not None:
-                retry = wait if retry is None else min(retry, wait)
-            if outcome in ("done", "rate"):
-                continue
-            note = step_note or note
-            outcome, wait, step_note = await layers.step(api, chat_id, path, job, clients)
-            if wait is not None:
-                retry = wait if retry is None else min(retry, wait)
-            if outcome in ("done", "rate"):
-                continue
-            note = step_note or note
-            outcome, wait, step_note = await threads.step(api, chat_id, path, job, clients)
-            if wait is not None:
-                retry = wait if retry is None else min(retry, wait)
-            if outcome in ("done", "rate"):
-                continue
-            note = step_note or note
-        job.progress(total, total, note if note else ("" if model else "нет подключения для векторов"))
+                note = step_note or note
+                outcome, wait, step_note = await faces.step(api, chat_id, path, job, clients,
+                                                            lambda: member_stems(api, chat_id))
+                if wait is not None:
+                    retry = wait if retry is None else min(retry, wait)
+                if outcome in ("done", "rate"):
+                    continue
+                note = step_note or note
+                outcome, wait, step_note = await layers.step(api, chat_id, path, job, clients)
+                if wait is not None:
+                    retry = wait if retry is None else min(retry, wait)
+                if outcome in ("done", "rate"):
+                    continue
+                note = step_note or note
+                outcome, wait, step_note = await threads.step(api, chat_id, path, job, clients)
+                if wait is not None:
+                    retry = wait if retry is None else min(retry, wait)
+                if outcome in ("done", "rate"):
+                    continue
+                note = step_note or note
+            job.progress(total, total, note if note else ("" if model else "нет подключения для векторов"))
+            diaglog.info(api, "job", "done", "Фоновая задача завершена", chat_id=chat_id, note=note, retry=retry)
+            return retry
         return retry
-    return retry
+    except asyncio.CancelledError:
+        diaglog.warn(api, "job", "cancelled", "Фоновая задача прервана", chat_id=chat_id)
+        raise
+    finally:
+        diaglog.clear_activity(api, chat_id)

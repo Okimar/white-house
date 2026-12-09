@@ -91,5 +91,8 @@ ACTIONS: dict[str, tuple[str, bool, str]] = {
     "bulk_state": ("{chat_id} -> progress and spent cost of the whole-chat run", True, ""),
     "bulk_start": ("{chat_id, confirmed: true} -> go through the whole chat in background (read bulk_estimate first)",
                    False, "Разобрать весь чат? Это тратит деньги."),
-    "bulk_stop": ("{chat_id} -> stop the whole-chat run (progress stays)", False, ""),
+    "bulk_stop": ("{chat_id} -> stop the whole-chat run, clear queued chapters, and cancel background job", False, ""),
+    "logs": ("{chat_id?, all?, level?, limit?} -> recent Memory++ diagnostic log entries and live activity", True, ""),
+    "logs_export": ("{chat_id?, all?, limit?} -> full plain-text diagnostic report ready to share", True, ""),
+    "logs_clear": ("{chat_id?, all?} -> clear Memory++ diagnostic logs", False, ""),
 }

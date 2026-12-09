@@ -246,3 +246,32 @@ async def test_threads_and_summaries_recover_from_tight_400_token_budget():
     assert t_res == {"new": [], "changes": []}
     assert len(t_shrunk) >= 1
 
+
+def test_diaglog_activity_file_logging_and_clear(tmp_path):
+    """`diaglog` records structured entries to ring + `memory.log`, tracks live activity, and clears cleanly."""
+    from tavern.builtin_plugins.memory import diaglog
+
+    api = type("StubAPI", (), {
+        "ctx": type("Ctx", (), {"paths": type("Paths", (), {"logs": tmp_path})()})(),
+        "log": type("L", (), {"info": lambda *a, **k: None, "warning": lambda *a, **k: None})(),
+        "notify": lambda *a, **k: None,
+    })()
+
+    diaglog.clear(api, all_chats=True)
+    diaglog.info(api, "summary", "start", "Начат пересказ главы 1", chat_id="chat-1", chapter_no=1)
+    diaglog.error(api, "llm", "err", "Provider returned 400", chat_id="chat-1", status=400)
+    diaglog.set_activity(api, "chat-1", stage="summary", chapter_id="c1", chapter_no=1, detail="чанк 1/3")
+
+    act = diaglog.get_activity("chat-1")
+    assert act is not None and act["stage"] == "summary" and act["chapter_no"] == 1
+    assert (tmp_path / "memory.log").exists()
+    entries = diaglog.list_entries(api, chat_id="chat-1")
+    assert len(entries) == 2
+    errs = diaglog.list_entries(api, chat_id="chat-1", level="ERROR")
+    assert len(errs) == 1 and errs[0]["data"]["status"] == 400
+
+    diaglog.clear_activity(api, "chat-1")
+    assert diaglog.get_activity("chat-1") is None
+    assert diaglog.clear(api, chat_id="chat-1") == 2
+
+

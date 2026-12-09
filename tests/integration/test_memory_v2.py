@@ -270,3 +270,19 @@ async def test_resummarize_all_bulk_reset_and_versions_count(client, ctx, fake_l
     assert r1_reset["state"] == "raw" and r1_reset["tries"] == 0
     assert c1["id"] not in mem_store.runs(ctx.db, mem_store.THREAD_RUNS, chat_id)
 
+    # bulk_stop clears `force` queue immediately so chapters no longer show `queued=True`
+    stopped = await view(client, chat_id, "bulk_stop")
+    assert stopped["stopped"] is True and stopped["on"] is False and stopped["queued_count"] == 0
+    v_after_stop = await view(client, chat_id)
+    assert all(not c["queued"] for c in v_after_stop["chapters"])
+
+    # Logs actions: entries recorded, exportable as plain text, and clearable
+    logs_res = await view(client, chat_id, "logs")
+    assert len(logs_res["entries"]) >= 1
+    assert logs_res["log_path"].endswith("memory.log")
+    exp = await view(client, chat_id, "logs_export")
+    assert "Memory++ v2 Diagnostic Report" in exp["text"] and chat_id in exp["text"]
+    cleared = await view(client, chat_id, "logs_clear")
+    assert cleared["cleared"] >= 1
+
+
