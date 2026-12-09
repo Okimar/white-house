@@ -96,61 +96,81 @@ export function SpendingSettings({ onError }) {
 
   return html`
     <section class="spending stack" data-slot="spending-settings">
-      <p class="hint">Расход считается всегда; галочки решают только, где его показывать.</p>
-      <h3>Где показывать</h3>
-      <div class="row">
-        ${PLACES.map(([id, label]) => html`<label key=${id}><input type="checkbox" checked=${settings.show[id]}
-          onChange=${(e) => change({ show: { ...settings.show, [id]: e.target.checked } })} />${label}</label>`)}
-        <label><input type="checkbox" checked=${settings.tokens}
-          onChange=${(e) => change({ tokens: e.target.checked })} />и токены</label>
+      <div class="settings-section stack">
+        <h3>Где показывать</h3>
+        <p class="hint">Расход считается всегда для всех запросов. Отметьте, где показывать суммы.</p>
+        <div class="check-grid spend-checks">
+          ${PLACES.map(([id, label]) => html`<label key=${id} class="check"><input type="checkbox" checked=${settings.show[id]}
+            onChange=${(e) => change({ show: { ...settings.show, [id]: e.target.checked } })} /><span>${label}</span></label>`)}
+          <label class="check"><input type="checkbox" checked=${settings.tokens}
+            onChange=${(e) => change({ tokens: e.target.checked })} /><span>и токены</span></label>
+        </div>
       </div>
 
-      <h3>Валюта</h3>
-      <div class="row">
-        <input class="num" value=${settings.currency.code} placeholder="$" aria-label="Своя валюта" maxlength="8"
-          onInput=${(e) => change({ currency: { ...settings.currency, code: e.target.value } })} />
-        <label>за 1 $ ${decimal("rate", settings.currency.rate, "Курс: сколько за доллар",
-          (rate) => change({ currency: { ...settings.currency, rate } }), { disabled: !settings.currency.code })}</label>
-      </div>
-      <p class="hint">Пусто — в долларах. Сервисы берут доллары; курс вы пишете сами.</p>
-
-      <h3>Лимит</h3>
-      <div class="row spend-limits-grid">
-        <label class="stack">В день, ${cur} ${decimal("day", settings.limits.day, "Лимит в день",
-          (day) => change({ limits: { ...settings.limits, day } }), { placeholder: "нет" })}</label>
-        <label class="stack">В месяц, ${cur} ${decimal("month", settings.limits.month, "Лимит в месяц",
-          (month) => change({ limits: { ...settings.limits, month } }), { placeholder: "нет" })}</label>
-        <label class="stack">Действие у лимита
-          <${Select} value=${settings.on_limit} aria-label="Что делать у лимита"
-            onChange=${(e) => change({ on_limit: e.target.value })}>
-            <option value="warn">только предупреждать</option>
-            <option value="stop">не отправлять новые запросы</option>
-          </${Select}>
-        </label>
+      <div class="settings-section stack">
+        <h3>Валюта</h3>
+        <div class="spend-currency-grid">
+          <label class="stack">Символ валюты
+            <input class="num" value=${settings.currency.code} placeholder="$" aria-label="Символ валюты" maxlength="8"
+              onInput=${(e) => change({ currency: { ...settings.currency, code: e.target.value } })} />
+          </label>
+          <label class="stack">Курс за 1 $
+            ${decimal("rate", settings.currency.rate, "Курс за 1 $",
+              (rate) => change({ currency: { ...settings.currency, rate } }), {
+                disabled: !settings.currency.code,
+                placeholder: "напр. 95",
+              })}
+          </label>
+        </div>
+        <p class="hint">Сервисы считают расход в долларах. Чтобы видеть суммы в своей валюте (например, в рублях), укажите её символ и курс. Если оставить символ пустым — всё останется в долларах.</p>
       </div>
 
-      <h3>Свои цены</h3>
-      <p class="hint">Долларов за миллион токенов. Своя цена важнее цены сервиса.</p>
-      <ul class="list">
-        ${prices.map((p, i) => html`<li key=${i} class="spend-price-row">
-          <input class="grow" value=${p.model} placeholder="модель" aria-label="Модель" onInput=${(e) => setPrice(i, { model: e.target.value })} />
-          <div class="spend-price-inputs">
-            <label>Запрос, $ <input class="num" type="text" inputmode="decimal" value=${p.in}
-              onInput=${(e) => setPrice(i, { in: e.target.value })} /></label>
-            <label>Ответ, $ <input class="num" type="text" inputmode="decimal" value=${p.out}
-              onInput=${(e) => setPrice(i, { out: e.target.value })} /></label>
-            <${IconButton} icon="trash-2" label=${"Убрать цену для модели " + (p.model || ("№" + (i + 1)))}
-              onClick=${() => { setPrices(prices.filter((_, j) => j !== i)); setDirty(true); }} />
-          </div>
-        </li>`)}
-      </ul>
-      <div class="row">
-        <button type="button" onClick=${() => { setPrices([...prices, { model: "", in: 0, out: 0 }]); setDirty(true); }}><${Icon} name="plus" /> Цена</button>
+      <div class="settings-section stack">
+        <h3>Лимит расходов</h3>
+        <p class="hint">Помогает не потратить лишнего за день или за месяц. Оставьте поле пустым, если лимит не нужен.</p>
+        <div class="row spend-limits-grid">
+          <label class="stack">В день, ${cur} ${decimal("day", settings.limits.day, "Лимит в день",
+            (day) => change({ limits: { ...settings.limits, day } }), { placeholder: "нет" })}</label>
+          <label class="stack">В месяц, ${cur} ${decimal("month", settings.limits.month, "Лимит в месяц",
+            (month) => change({ limits: { ...settings.limits, month } }), { placeholder: "нет" })}</label>
+          <label class="stack">Что делать при превышении
+            <${Select} value=${settings.on_limit} aria-label="Что делать у лимита"
+              onChange=${(e) => change({ on_limit: e.target.value })}>
+              <option value="warn">Только предупреждать</option>
+              <option value="stop">Останавливать новые запросы</option>
+            </${Select}>
+          </label>
+        </div>
+      </div>
+
+      <div class="settings-section stack">
+        <h3>Свои цены моделей</h3>
+        <p class="hint">Укажите цену в долларах за 1 миллион токенов, если сервис не присылает цену сам или вы хотите задать свою. Своя цена всегда важнее цены сервиса.</p>
+        ${prices.length > 0 && html`<ul class="list">
+          ${prices.map((p, i) => html`<li key=${i} class="spend-price-row">
+            <input class="grow" value=${p.model} placeholder="модель" aria-label="Модель" onInput=${(e) => setPrice(i, { model: e.target.value })} />
+            <div class="spend-price-inputs">
+              <label>Запрос, $ <input class="num" type="text" inputmode="decimal" value=${p.in}
+                onInput=${(e) => setPrice(i, { in: e.target.value })} /></label>
+              <label>Ответ, $ <input class="num" type="text" inputmode="decimal" value=${p.out}
+                onInput=${(e) => setPrice(i, { out: e.target.value })} /></label>
+              <${IconButton} icon="trash-2" label=${"Убрать цену для модели " + (p.model || ("№" + (i + 1)))}
+                onClick=${() => { setPrices(prices.filter((_, j) => j !== i)); setDirty(true); }} />
+            </div>
+          </li>`)}
+        </ul>`}
+        <div class="row">
+          <button type="button" onClick=${() => { setPrices([...prices, { model: "", in: 0, out: 0 }]); setDirty(true); }}><${Icon} name="plus" /> Добавить цену</button>
+        </div>
+      </div>
+
+      <div class="spend-save-bar">
+        <span class="muted">${dirty ? "Есть несохранённые изменения" : "Все настройки сохранены"}</span>
         <span class="spacer"></span>
-        <button type="button" class="primary" disabled=${!dirty} onClick=${save}>Сохранить</button>
+        <button type="button" class="primary" disabled=${!dirty} onClick=${save}>Сохранить настройки</button>
       </div>
 
-      ${report && html`
+      ${report && html`<div class="settings-section stack">
         <h3>За последний месяц</h3>
         <p class="hint">С ${report.since}</p>
         ${!report.models.length && html`<p class="muted">Запросов пока не было.</p>`}
@@ -180,6 +200,7 @@ export function SpendingSettings({ onError }) {
         ${report.days.length > 0 && html`<ul class="list spend-days">
           ${report.days.map((d) => html`<li key=${d.day} class="row"><span>${d.day}</span><span class="spacer"></span>
             <span class="muted">${sumLine(d, settings)}</span></li>`)}
-        </ul>`}`}
+        </ul>`}
+      </div>`}
     </section>`;
 }

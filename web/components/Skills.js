@@ -8,7 +8,7 @@ import { html, useState, useEffect, useRef } from "../vendor/preact-htm.mjs";
 import { api } from "../core/api.js";
 import { notify } from "../core/notify.js";
 import { getChoice, setChoice } from "../core/choice.js";
-import { Icon } from "./Icon.js";
+import { Icon, IconButton } from "./Icon.js";
 import { ask } from "./Dialogs.js";
 import { Pending, EmptyNote, useLoad } from "./State.js";
 
@@ -20,6 +20,14 @@ const groupOf = (s) => (s.source === "own" && /^(url|file):/.test(s.origin || ""
 const originLabel = (o) => (o === "assistant" ? "Написана помощником" : o.startsWith("url:") ? `Загружена по ссылке: ${o.slice(4)}`
   : o.startsWith("file:") ? `Загружена из файла: ${o.slice(5)}` : "");
 const AUDIENCE = { assistant: "помощник", programmer: "программист", both: "помощник и программист" };
+const BUILTIN_HINTS = {
+  characters: "Создаёт карточку персонажа, дорабатывает готовую или делит её на пузыри.",
+  "lorebook-work": "Разбирает готовый лорбук по записям: правит, связывает и выделяет персонажей.",
+  lorebooks: "Создаёт с нуля новый лорбук — мир, город или правила для ролевой игры.",
+  regex: "Пишет, проверяет и объясняет правила очистки и оформления текста ответов.",
+  "theme-scripts": "Помогает писать эффекты для тем: кнопки, анимации и реакции на сообщения.",
+  unslop: "Улучшает внешний вид интерфейса: убирает визуальный шум и выравнивает цвета.",
+};
 
 function wanted() {
   try { const id = localStorage.getItem(OPEN_SKILL_KEY); localStorage.removeItem(OPEN_SKILL_KEY); return id; } catch { return null; }
@@ -37,12 +45,17 @@ export function Skills({ onError }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const fileInput = useRef(null);
+  const viewRef = useRef(null);
 
   const reload = () => loaded.reload();
   const remembered = useRef(getChoice("skill")); // a remembered skill may be gone: then no error, just no selection
   useEffect(() => {
     if (!openId) { setSkill(null); setDraft(null); return; }
-    api.get(`/skills/${encodeURIComponent(openId)}`).then((s) => { setSkill(s); setDraft(s.readonly ? null : { ...s }); })
+    api.get(`/skills/${encodeURIComponent(openId)}`).then((s) => {
+      setSkill(s);
+      setDraft(s.readonly ? null : { ...s });
+      if (viewRef.current) viewRef.current.scrollTop = 0;
+    })
       .catch((e) => { if (remembered.current !== openId) onError(e.message); setOpenId(null); });
   }, [openId]);
 
@@ -116,24 +129,30 @@ export function Skills({ onError }) {
   });
 
   const status = (s) => (s.replaced ? "заменена вашим дубликатом" : !s.enabled ? "выключена"
-    : s.used ? "включена, помощник читает" : "включена, только для программиста");
+    : !s.used ? "только для программиста" : "");
 
   const q = searchQuery.trim().toLowerCase();
   const filteredList = list.filter((s) => !q || s.title.toLowerCase().includes(q) || s.name.toLowerCase().includes(q) || (s.description && s.description.toLowerCase().includes(q)));
 
-  const item = (s) => html`<div key=${s.id} class=${"skills-item" + (s.id === openId ? " open" : "") + (s.used ? "" : " off")}>
-    <label class="check-tap"><input type="checkbox" checked=${s.enabled} aria-label=${"Включить: " + s.title}
-      onChange=${() => toggle(s)} /></label>
-    <button class="link" aria-current=${s.id === openId ? "true" : undefined}
-      aria-label=${"Выбрать инструкцию " + s.title}
-      onClick=${() => pick(s.id)}>${s.title}</button>
-    <small class="muted">${status(s)}</small>
-  </div>`;
+  const item = (s) => {
+    const desc = BUILTIN_HINTS[s.name] || (s.source === "builtin" || s.source === "dev" ? "" : s.description);
+    const badge = status(s);
+    return html`<div key=${s.id} class=${"skills-item" + (s.id === openId ? " open" : "") + (s.used ? "" : " off")}>
+      <label class="check-tap"><input type="checkbox" checked=${s.enabled} aria-label=${"Включить: " + s.title}
+        onChange=${() => toggle(s)} /></label>
+      <button type="button" class="skills-item-btn" aria-current=${s.id === openId ? "true" : undefined}
+        aria-label=${"Выбрать инструкцию " + s.title}
+        onClick=${() => pick(s.id)}>
+        <span class="skills-item-title">${s.title}</span>
+        ${desc && html`<span class="skills-item-desc">${desc}</span>`}
+        ${badge && html`<small class="muted">${badge}</small>`}
+      </button>
+    </div>`;
+  };
 
-  return html`<div class="skills" data-slot="skills">
+  return html`<div class=${"skills" + (!skill ? " skills-empty" : "")} data-slot="skills">
     <div class="skills-list" data-slot="skills-list">
-      <p class="hint">Инструкции помощнику для разных работ. Он сам выбирает подходящую; в беседе видно строку
-        <${Icon} name="book-open" /> «Инструкция: …». Текст на английском — так модели держат его надёжнее.</p>
+      <p class="hint">Подсказки, по которым помощник решает задачи. Галочка слева включает инструкцию; нажмите на название, чтобы прочитать или отредактировать.</p>
       ${list.length >= 4 && html`
         <div class="settings-filter-bar" role="search">
           <input type="search" placeholder="Быстрый поиск инструкции..." value=${searchQuery}
@@ -141,25 +160,19 @@ export function Skills({ onError }) {
         </div>`}
       <button type="button" onClick=${create}><${Icon} name="plus" /> Новая инструкция</button>
       <div class="skills-import" data-slot="skills-import">
+        <input value=${link} placeholder="Ссылка на файл инструкции" aria-label="Ссылка на файл инструкции"
+          onInput=${(e) => setLink(e.target.value)} onKeyDown=${(e) => { if (e.key === "Enter") fromLink(); }} />
         <div class="row">
-          <input value=${link} placeholder="Ссылка на файл SKILL.md" aria-label="Ссылка на файл инструкции"
-            onInput=${(e) => setLink(e.target.value)} onKeyDown=${(e) => { if (e.key === "Enter") fromLink(); }} />
-          <button type="button" disabled=${busy || !link.trim()} onClick=${fromLink}><${Icon} name="download" /> Загрузить</button>
+          <button type="button" disabled=${busy || !link.trim()} onClick=${fromLink}><${Icon} name="download" /> Загрузить по ссылке</button>
+          <button type="button" onClick=${() => fileInput.current && fileInput.current.click()} disabled=${busy}><${Icon} name="upload" /> Загрузить из файла</button>
         </div>
-        <button type="button" onClick=${() => fileInput.current && fileInput.current.click()} disabled=${busy}><${Icon} name="upload" /> Загрузить из файла</button>
         <input ref=${fileInput} type="file" hidden onChange=${fromFile} />
-        <p class="hint">Подходят инструкции в формате Claude Code (SKILL.md). Загружается только текст, ничего не запускается;
-          файлы, на которые ссылается инструкция, не переносятся. Ссылка открывается через защищённую загрузку: адреса вашей
-          сети и этого устройства закрыты.</p>
+        <p class="hint">Можно добавить готовую инструкцию текстом по ссылке или с устройства. Загружается только текст — никакие программы и скрипты из файла не запускаются.</p>
         ${notes.length > 0 && html`<ul class="skills-notes" role="status" aria-live="polite">${notes.map((n, i) => html`<li key=${i}>${n}</li>`)}</ul>`}
       </div>
       ${!loaded.data && html`<${Pending} error=${loaded.error} onRetry=${loaded.reload} />`}
       ${loaded.data && list.length === 0 && html`<${EmptyNote} icon="book-open" title="Инструкций пока нет"
-        hint="Создайте свою или дублируйте встроенную.">
-        <div class="empty-actions">
-          <button class="empty-btn" onClick=${create}><${Icon} name="plus" /> Создать инструкцию</button>
-        </div>
-      </${EmptyNote}>`}
+        hint="Создайте свою или выберите встроенную."><//>`}
       ${loaded.data && list.length > 0 && filteredList.length === 0 && html`<${EmptyNote} icon="search" title="Ничего не найдено"
         hint="Попробуйте изменить поисковый запрос.">
         <div class="empty-actions">
@@ -181,18 +194,12 @@ export function Skills({ onError }) {
         </div>`;
       })}
     </div>
-    ${!skill && html`<div class="skills-view skills-view-empty" data-slot="skills-view">
-      <${EmptyNote} icon="book-open" title="Инструкция не выбрана"
-        hint="Выберите инструкцию из списка слева, чтобы просмотреть её формулировки, настройки аудитории и правила для критика, или создайте новую.">
-        <div class="empty-actions">
-          <button class="empty-btn" onClick=${create}><${Icon} name="plus" /> Создать инструкцию</button>
-        </div>
-      </${EmptyNote}>
-    </div>`}
-    ${skill && html`<div class="skills-view" data-slot="skills-view">
+    ${skill && html`<div class="skills-view" data-slot="skills-view" ref=${viewRef}>
       <div class="row">
         <h3>${skill.title}</h3>
         <span class="muted">${skill.name} · для: ${AUDIENCE[skill.audience] || skill.audience}${skill.plugin ? ` · дополнение ${skill.plugin}` : ""}</span>
+        <span class="spacer"></span>
+        <${IconButton} icon="x" label="Закрыть инструкцию" onClick=${async () => { if (await discardOk()) setOpenId(null); }} />
       </div>
       ${originLabel(skill.origin || "") && html`<p class="muted">${originLabel(skill.origin)}</p>`}
       ${/^(url|file):/.test(skill.origin || "") && html`<p class="hint">Это чужой текст: он подсказывает помощнику, как работать, но не

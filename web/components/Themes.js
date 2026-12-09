@@ -280,7 +280,12 @@ export function Themes({ themes, deleted, settings, characters, chatLook = null,
   };
 
   if (parked === undefined) return html`<div class="settings-pending" aria-busy="true"></div>`;
+  const customThemeCount = characters.filter((c) => {
+    const id = (settings.character_themes || {})[c.id];
+    return id && byId[id];
+  }).length;
   return html`
+    <div class="stack" data-slot="look-settings">
     ${needsApproval && html`<div class="notice" role="alert">
       <p>Тема «${pending.name}» хочет запустить свой скрипт эффектов (анимации, интерактив).
         Скрипт получает доступ ко всему приложению, включая чаты. Разрешайте только темам из надёжных источников.
@@ -301,71 +306,83 @@ export function Themes({ themes, deleted, settings, characters, chatLook = null,
       </div>
     </div>`}
 
-    <h2>Темы</h2>
-    <div class="theme-grid" data-slot="theme-grid">
-      ${themes.map((t) => html`<${ThemeCard} key=${t.id} theme=${t} active=${t.id === current}
-        onPick=${pick} onCopy=${copy} onDelete=${remove} onVersions=${showVersions} />`)}
-      ${themes.length === 0 && html`<div class="theme-empty"><p>Нет доступных тем. Установите тему из файла или создайте свою через раздел «Цвета».</p></div>`}
-    </div>
-    <input ref=${fileInput} type="file" hidden
-      onChange=${(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) importFile(f); }} />
-    <div class="row">
-      <button onClick=${() => fileInput.current.click()}>Установить тему из файла</button>
-      <a href="/?safe" class="muted safe-link" title="Откроет страницу без тем и скриптов. Из консоли: python -m tavern safe-mode on">Безопасный режим</a>
-    </div>
+    <section class="settings-section stack">
+      <h2>Темы</h2>
+      <div class="theme-grid" data-slot="theme-grid">
+        ${themes.map((t) => html`<${ThemeCard} key=${t.id} theme=${t} active=${t.id === current}
+          onPick=${pick} onCopy=${copy} onDelete=${remove} onVersions=${showVersions} />`)}
+        ${themes.length === 0 && html`<div class="theme-empty"><p>Нет доступных тем. Установите тему из файла или создайте свою через раздел «Цвета».</p></div>`}
+      </div>
+      <input ref=${fileInput} type="file" hidden
+        onChange=${(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) importFile(f); }} />
+      <div class="row">
+        <button onClick=${() => fileInput.current.click()}>Установить тему из файла</button>
+        <a href="/?safe" class="muted safe-link" title="Откроет страницу без тем и скриптов. Из консоли: python -m tavern safe-mode on">Безопасный режим</a>
+      </div>
 
-    ${deleted.length > 0 && html`
-      <h2>Удалённые темы</h2>
-      <ul class="list">
-        ${deleted.map((d) => html`<li key=${d.id}>
-          <span class="item">${d.name}</span>
-          <button onClick=${() => showVersions(d)}>Вернуть…</button>
-        </li>`)}
-      </ul>`}
+      ${deleted.length > 0 && html`
+        <h3>Удалённые темы</h3>
+        <ul class="list">
+          ${deleted.map((d) => html`<li key=${d.id}>
+            <span class="item">${d.name}</span>
+            <button onClick=${() => showVersions(d)}>Вернуть…</button>
+          </li>`)}
+        </ul>`}
 
-    ${versions && html`<div class="notice" ref=${versionsBox}>
-      <strong>Версии темы «${versions.theme.name}»</strong>
-      ${versions.list.length === 0 && html`<p class="muted">Сохранённых версий нет</p>`}
-      <ul class="list">
-        ${versions.list.map((v) => html`<li key=${v.version}>
-          <span class="item">${new Date(v.saved_at).toLocaleString("ru-RU")} — ${v.name}${v.theme_version ? " v" + v.theme_version : ""}</span>
-          <button onClick=${() => restore(v.version)}>Вернуть</button>
-        </li>`)}
-      </ul>
-      <button onClick=${() => setVersions(null)}>Закрыть</button>
-    </div>`}
+      ${versions && html`<div class="notice" ref=${versionsBox}>
+        <strong>Версии темы «${versions.theme.name}»</strong>
+        ${versions.list.length === 0 && html`<p class="muted">Сохранённых версий нет</p>`}
+        <ul class="list">
+          ${versions.list.map((v) => html`<li key=${v.version}>
+            <span class="item">${new Date(v.saved_at).toLocaleString("ru-RU")} — ${v.name}${v.theme_version ? " v" + v.theme_version : ""}</span>
+            <button onClick=${() => restore(v.version)}>Вернуть</button>
+          </li>`)}
+        </ul>
+        <button onClick=${() => setVersions(null)}>Закрыть</button>
+      </div>`}
 
-    ${!SAFE_MODE && pending && !pending.error && html`<${ColorEditor} theme=${pending} onError=${onError}
-      onSaved=${async (id, same) => { if (same) { reloadThemeCss(); await onChanged(); } else await save({ theme: id }); }} />`}
+      ${!SAFE_MODE && pending && !pending.error && html`<${ColorEditor} theme=${pending} onError=${onError}
+        onSaved=${async (id, same) => { if (same) { reloadThemeCss(); await onChanged(); } else await save({ theme: id }); }} />`}
+    </section>
 
-    <h2>Вид чата</h2>
-    <${Select} value=${settings.chat_view || "bubbles"} aria-label="Как показывать сообщения чата"
-      onChange=${(e) => save({ chat_view: e.target.value })}>
-      <option value="bubbles">Пузыри: у каждого сообщения своя рамка</option>
-      <option value="document">Документ: сплошной текст, над каждым сообщением тонкая строка с именем</option>
-    </${Select}>
-    <p class="hint">Действует во всех чатах. Одному чату вид меняется в его меню «⋯», пункт «Вид».
-      «Документ» даёт тексту почти всю ширину экрана.</p>
+    <section class="settings-section stack">
+      <h2>Вид чата</h2>
+      <label class="stack">Отображение сообщений
+        <${Select} value=${settings.chat_view || "bubbles"} aria-label="Как показывать сообщения чата"
+          onChange=${(e) => save({ chat_view: e.target.value })}>
+          <option value="bubbles">Пузыри: у каждого сообщения своя рамка</option>
+          <option value="document">Документ: сплошной текст, над каждым сообщением тонкая строка с именем</option>
+        </${Select}>
+      </label>
+      <p class="hint">Действует во всех чатах. Одному чату вид меняется в его меню «⋯», пункт «Вид».
+        «Документ» даёт тексту почти всю ширину экрана.</p>
+    </section>
+
     ${chatLook}
 
     ${characters.length > 0 && html`
-      <h2>Тема персонажа</h2>
-      <p class="muted">Чат с персонажем откроется в его теме. «Общая» — тема, выбранная выше.</p>
-      <ul class="list">
-        ${characters.map((c) => {
-          const chosen = byId[(settings.character_themes || {})[c.id]];
-          return html`<li key=${c.id}>
-            <span class="item">${c.name}</span>
-            <${Select} aria-label=${"Тема для " + c.name} value=${chosen ? chosen.id : ""}
-              onChange=${(e) => setCharacterTheme(c.id, e.target.value)}>
-              <option value="">Общая</option>
-              ${themes.filter((t) => !t.error).map((t) => html`<option key=${t.id} value=${t.id}>${t.name}</option>`)}
-            </${Select}>
-            ${chosen && chosen.script && !scriptAllowed(chosen, settings) && html`<button
-              title="Тема запускает свой скрипт: он получает доступ ко всему приложению"
-              onClick=${() => allowScript(chosen)}>Разрешить эффекты</button>`}
-          </li>`;
-        })}
-      </ul>`}
+      <details class="settings-details" data-slot="character-themes-details">
+        <summary>Тема для отдельного персонажа · ${characters.length}${customThemeCount > 0 ? ` (настроено: ${customThemeCount})` : ""}</summary>
+        <div class="stack" style="margin-top: 8px;">
+          <p class="hint">Чат с персонажем откроется в выбранной для него теме. «Общая» — основная тема из раздела выше.</p>
+          <ul class="list">
+            ${characters.map((c) => {
+              const chosen = byId[(settings.character_themes || {})[c.id]];
+              return html`<li key=${c.id}>
+                <span class="item">${c.name}</span>
+                <${Select} aria-label=${"Тема для " + c.name} value=${chosen ? chosen.id : ""}
+                  onChange=${(e) => setCharacterTheme(c.id, e.target.value)}>
+                  <option value="">Общая</option>
+                  ${themes.filter((t) => !t.error).map((t) => html`<option key=${t.id} value=${t.id}>${t.name}</option>`)}
+                </${Select}>
+                ${chosen && chosen.script && !scriptAllowed(chosen, settings) && html`<button
+                  title="Тема запускает свой скрипт: он получает доступ ко всему приложению"
+                  onClick=${() => allowScript(chosen)}>Разрешить эффекты</button>`}
+              </li>`;
+            })}
+          </ul>
+        </div>
+      </details>`}
+    </div>
   `;
 }

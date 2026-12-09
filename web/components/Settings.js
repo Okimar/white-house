@@ -170,79 +170,98 @@ export function Settings({ settings, themes, deletedThemes, characters, initialT
         `}
         ${tab === "look" && html`<${Themes} themes=${themes} deleted=${deletedThemes} settings=${settings}
           characters=${characters} onChanged=${onChanged} onError=${onError} chatLook=${html`
-          <label class="stack">Плотность чата
-            <${Select} value=${settings.chat_density || "compact"} aria-label="Плотность текста в чате"
-              aria-describedby="hint-chat-density" onChange=${(e) => saveSetting({ chat_density: e.target.value })}>
-              <option value="compact">Плотно, как в SillyTavern</option>
-              <option value="roomy">Просторно: крупный шрифт и отступы</option>
-            </${Select}>
-          </label>
-          <p id="hint-chat-density" class="hint">Плотно — больше текста на экране: шрифт поменьше, строки ближе, между абзацами небольшой зазор.</p>
+          <section class="settings-section stack">
+            <h2>Текст в чате</h2>
+            <div class="look-grid">
+              <div class="stack">
+                <label class="stack">Плотность чата
+                  <${Select} value=${settings.chat_density || "compact"} aria-label="Плотность текста в чате"
+                    aria-describedby="hint-chat-density" onChange=${(e) => saveSetting({ chat_density: e.target.value })}>
+                    <option value="compact">Плотно, как в SillyTavern</option>
+                    <option value="roomy">Просторно: крупный шрифт и отступы</option>
+                  </${Select}>
+                </label>
+                <p id="hint-chat-density" class="hint">Плотно — больше текста на экране: шрифт поменьше, строки ближе, между абзацами небольшой зазор.</p>
+              </div>
+              <div class="stack">
+                <label class="stack">Размер текста в чате
+                  <${Select} value=${String(settings.chat_font_size || "")} aria-label="Размер текста сообщений"
+                    aria-describedby="hint-chat-font" onChange=${(e) => saveSetting({ chat_font_size: e.target.value ? Number(e.target.value) : null })}>
+                    <option value="">Как у плотности (${settings.chat_density === "roomy" ? 17 : 16} px)</option>
+                    ${[13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 26].map((n) => html`<option key=${n} value=${String(n)}>${n} px</option>`)}
+                  </${Select}>
+                </label>
+                <p id="hint-chat-font" class="hint">Только текст сообщений и размышлений. Кнопки и меню не меняются.</p>
+              </div>
+            </div>
+          </section>
 
-          <label class="stack">Размер текста в чате
-            <${Select} value=${String(settings.chat_font_size || "")} aria-label="Размер текста сообщений"
-              aria-describedby="hint-chat-font" onChange=${(e) => saveSetting({ chat_font_size: e.target.value ? Number(e.target.value) : null })}>
-              <option value="">Как у плотности (${settings.chat_density === "roomy" ? 17 : 16} px)</option>
-              ${[13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 26].map((n) => html`<option key=${n} value=${String(n)}>${n} px</option>`)}
-            </${Select}>
-          </label>
-          <p id="hint-chat-font" class="hint">Только текст сообщений и размышлений. Кнопки и меню не меняются.</p>
+          <section class="settings-section stack">
+            <h2>Цветной текст</h2>
+            <p class="hint">Текст между метками красится в выбранный цвет во всех сообщениях. Например, кавычки " " красят прямую речь, звёздочки * * — действия. Модели уходит текст как есть.</p>
+            <${TextColors} settings=${settings} saveSetting=${saveSetting} />
+          </section>
 
-          <h3 class="settings-sub">Цветной текст</h3>
-          <${TextColors} settings=${settings} saveSetting=${saveSetting} />
-          <p class="hint">Текст между метками красится в выбранный цвет во всех сообщениях. Например, кавычки " " красят прямую речь, звёздочки * * — действия. Модели уходит текст как есть.</p>
+          <section class="settings-section stack">
+            <h2>Сообщения и режим чтения</h2>
+            <label class="stack">Размышления модели
+              <${Select} value=${settings.thinking_display || "folded"} aria-label="Как показывать размышления модели"
+                aria-describedby="hint-thinking-display"
+                onChange=${(e) => saveSetting({ thinking_display: e.target.value })}>
+                <option value="folded">Свёрнуты, открываются по нажатию</option>
+                <option value="open">Развёрнуты</option>
+                <option value="hidden">Скрыты</option>
+              </${Select}>
+            </label>
+            <p id="hint-thinking-display" class="hint">Отправлять ли прошлые размышления модели, настраивается в пресете: блок «История чата».</p>
 
-          <label class="stack">Размышления модели
-            <${Select} value=${settings.thinking_display || "folded"} aria-label="Как показывать размышления модели"
-              aria-describedby="hint-thinking-display"
-              onChange=${(e) => saveSetting({ thinking_display: e.target.value })}>
-              <option value="folded">Свёрнуты, открываются по нажатию</option>
-              <option value="open">Развёрнуты</option>
-              <option value="hidden">Скрыты</option>
-            </${Select}>
-          </label>
-          <p id="hint-thinking-display" class="hint">Отправлять ли прошлые размышления модели, настраивается в пресете: блок «История чата».</p>
+            <label class="stack">Кнопки сообщения
+              <${Select} value=${settings.message_actions || "menu"} aria-label="Как показывать кнопки сообщения"
+                aria-describedby="hint-message-actions"
+                onChange=${(e) => saveSetting({ message_actions: e.target.value })}>
+                <option value="menu">В выпадающем списке сбоку</option>
+                <option value="always">Все всегда на панели</option>
+              </${Select}>
+            </label>
+            <p id="hint-message-actions" class="hint">Отмеченные кнопки всегда на панели сообщения, остальные в списке.</p>
+            <div class="check-grid">
+              ${MESSAGE_ACTIONS.map((a) => html`<label key=${a.id} class="check"><input type="checkbox" checked=${pinned.includes(a.id)}
+                onChange=${(e) => togglePinned(a.id, e.target.checked)} /><span>${a.label}</span></label>`)}
+            </div>
 
-          <label class="stack">Кнопки сообщения
-            <${Select} value=${settings.message_actions || "menu"} aria-label="Как показывать кнопки сообщения"
-              aria-describedby="hint-message-actions"
-              onChange=${(e) => saveSetting({ message_actions: e.target.value })}>
-              <option value="menu">В выпадающем списке сбоку</option>
-              <option value="always">Все всегда на панели</option>
-            </${Select}>
-          </label>
-          <p id="hint-message-actions" class="hint">Отмеченные кнопки всегда на панели сообщения, остальные в списке.</p>
-          <div class="check-grid">
-            ${MESSAGE_ACTIONS.map((a) => html`<label key=${a.id}><input type="checkbox" checked=${pinned.includes(a.id)}
-              onChange=${(e) => togglePinned(a.id, e.target.checked)} /> ${a.label}</label>`)}
-          </div>
+            <label class="stack">Режим чтения: прятать пустое поле ввода через, секунд
+              <input type="number" inputmode="numeric" min="0" max="120" step="1" class="num"
+                value=${settings.reading_hide_seconds ?? 4} aria-describedby="hint-reading-hide"
+                onChange=${(e) => {
+                  const n = Math.round(Number(e.target.value));
+                  if (Number.isFinite(n) && n >= 0 && n <= 120) saveSetting({ reading_hide_seconds: n });
+                }} />
+            </label>
+            <p id="hint-reading-hide" class="hint">Поле ввода в режиме чтения уезжает само, если в нём ничего не написано. 0 — не прятать. Тап мимо поля прячет его сразу.</p>
+          </section>
 
-          <label class="stack">Режим чтения: прятать пустое поле ввода через, секунд
-            <input type="number" inputmode="numeric" min="0" max="120" step="1" class="num"
-              value=${settings.reading_hide_seconds ?? 4} aria-describedby="hint-reading-hide"
-              onChange=${(e) => {
-                const n = Math.round(Number(e.target.value));
-                if (Number.isFinite(n) && n >= 0 && n <= 120) saveSetting({ reading_hide_seconds: n });
-              }} />
-          </label>
-          <p id="hint-reading-hide" class="hint">Поле ввода в режиме чтения уезжает само, если в нём ничего не написано. 0 — не прятать. Тап мимо поля прячет его сразу.</p>
-
-          <label class="stack">Заметки возле сообщения
-            <${Select} value=${settings.notes_display || "few"} aria-label="Сколько заметок показывать возле сообщения"
-              aria-describedby="hint-notes-display"
-              onChange=${(e) => saveSetting({ notes_display: e.target.value })}>
-              <option value="few">Только последние, остальные по кнопке «Все заметки»</option>
-              <option value="all">Все подряд</option>
-            </${Select}>
-          </label>
-          ${(settings.notes_display || "few") === "few" && html`
-            <label class="stack">Сколько последних заметок показывать
-              <input type="number" min="1" max=${MAX_SHOWN} value=${settings.notes_shown || 2}
-                aria-label="Количество последних заметок возле сообщения"
-                aria-describedby="hint-notes-display"
-                onChange=${(e) => setNotesShown(e.target.value).then(onChanged).catch((err) => onError(err.message))} /></label>
-          `}
-          <p id="hint-notes-display" class="hint">Возле сообщения видны только последние заметки, под ними строка «Видны последние N из M». Число можно менять и прямо на этой строке.</p>
+          <details class="settings-details" data-slot="notes-look-details">
+            <summary>Заметки возле сообщения · ${(settings.notes_display || "few") === "few"
+              ? `последние ${settings.notes_shown || 2}` : "все подряд"}</summary>
+            <div class="stack" style="margin-top: 8px;">
+              <label class="stack">Сколько заметок показывать
+                <${Select} value=${settings.notes_display || "few"} aria-label="Сколько заметок показывать возле сообщения"
+                  aria-describedby="hint-notes-display"
+                  onChange=${(e) => saveSetting({ notes_display: e.target.value })}>
+                  <option value="few">Только последние, остальные по кнопке «Все заметки»</option>
+                  <option value="all">Все подряд</option>
+                </${Select}>
+              </label>
+              ${(settings.notes_display || "few") === "few" && html`
+                <label class="stack">Сколько последних заметок показывать
+                  <input type="number" min="1" max=${MAX_SHOWN} value=${settings.notes_shown || 2}
+                    aria-label="Количество последних заметок возле сообщения"
+                    aria-describedby="hint-notes-display"
+                    onChange=${(e) => setNotesShown(e.target.value).then(onChanged).catch((err) => onError(err.message))} /></label>
+              `}
+              <p id="hint-notes-display" class="hint">Возле сообщения видны только последние заметки, под ними строка «Видны последние N из M». Число можно менять и прямо на этой строке.</p>
+            </div>
+          </details>
         `} />`}
 
         ${tab === "main" && html`

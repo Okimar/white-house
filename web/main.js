@@ -457,11 +457,14 @@ function App() {
   }, [chat.running]);
 
   // Leaving a chat for the home page keeps the chat; the browser's Back does the same, and Forward returns.
+  const isTabletSide = () => menuMode === "side"
+    && window.matchMedia && window.matchMedia("(min-width: 721px) and (max-width: 1099px)").matches;
   const open = (id) => {
     if (id && !chatId) { try { history.pushState({ chat: id }, ""); } catch (e) { /* no history */ } }
     else if (id) { try { history.replaceState({ chat: id }, ""); } catch (e) { /* no history */ } }
     setChatId(id);
     setSheet(null);
+    if (isTabletSide()) setMenuFolded(true);
   };
   // A tap or a press outside the open drop-down (and outside the bar that opened it) closes it.
   useEffect(() => {
@@ -474,8 +477,18 @@ function App() {
     document.addEventListener("pointerdown", outside, true);
     return () => document.removeEventListener("pointerdown", outside, true);
   }, [sheet]);
+  // Tablet side drawer closes on Escape.
+  useEffect(() => {
+    if (menuMode !== "side" || menuFolded) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape" && isTabletSide()) setMenuFolded(true);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [menuMode, menuFolded]);
   const goHome = () => {
     setSheet(null);
+    if (isTabletSide()) setMenuFolded(true);
     if (history.state && history.state.chat) history.back(); // popstate closes the chat
     else setChatId(null);
   };
@@ -716,11 +729,11 @@ function App() {
       .catch((e) => onError(e.message))} />`;
 
   const shown = chatId && chat.chat;
-  const openAssistant = () => { setSheet(null); setShowAssistant(true); };
+  const openAssistant = () => { setSheet(null); if (isTabletSide()) setMenuFolded(true); setShowAssistant(true); };
   const askAssistant = (text) => { setAssistantStart({ text }); openAssistant(); };
-  const pickNewChat = () => { setSheet(null); setPickingNewChat(true); };
-  const openSearch = () => { setSheet(null); setShowSearch(true); };
-  const openSettings = (tab = true) => { setSheet(null); setShowSettings(tab); };
+  const pickNewChat = () => { setSheet(null); if (isTabletSide()) setMenuFolded(true); setPickingNewChat(true); };
+  const openSearch = () => { setSheet(null); if (isTabletSide()) setMenuFolded(true); setShowSearch(true); };
+  const openSettings = (tab = true) => { setSheet(null); if (isTabletSide()) setMenuFolded(true); setShowSettings(tab); };
   const assistantBusy = assistantState.waiting.length > 0 || assistantState.running.length > 0;
   const openAssistantMark = () => {
     setAssistantConv(assistantState.waiting[0] || assistantState.running[0]);
@@ -767,6 +780,7 @@ function App() {
     })) || "").trim();
     if (next && next !== current) renameChat(chatId, next);
   };
+  const topFolded = menuMode === "side" ? menuFolded : (menuFolded && Boolean(shown));
   return html`
     <div class="app" data-slot="app" data-chat-open=${shown ? "true" : "false"} data-sheet=${sheet ? "open" : "closed"}
       data-menu=${menuMode} data-menu-folded=${menuFolded ? "true" : "false"}>
@@ -780,15 +794,17 @@ function App() {
         onDeleteCharacter=${deleteCharacter} onSettings=${() => openSettings()}
         onAssistant=${openAssistant} onSearch=${openSearch} settings=${settings} onError=${onError}
         mode=${menuMode} onFold=${menuMode === "side" ? () => { setSheet(null); setMenuFolded(true); } : null} />
+      ${menuMode === "side" && !menuFolded && html`<div class="sidebar-backdrop" aria-hidden="true"
+        onClick=${() => setMenuFolded(true)} />`}
       ${sheet && html`<${SheetKeys} onClose=${() => setSheet(null)} />`}
       <main class="main" data-slot="chat" data-view=${chatView} data-running=${chat.running ? "true" : "false"}
         data-density=${settings.chat_density === "roomy" ? "roomy" : "compact"}
         data-reading=${reading && shown ? "true" : "false"} data-write=${writeOpen ? "open" : "closed"}
         style=${settings.chat_font_size ? { "--text-reading": `${settings.chat_font_size}px` } : null}>
         <div class="scene" data-slot="scene" aria-hidden="true"></div>
-        ${menuMode === "top" && !menuFolded && html`<nav class="menubar only-wide" data-slot="menubar" aria-label="Меню">
-          <${IconButton} icon="chevron-down" label="Свернуть меню" class="fold-menu" data-slot="fold-menu"
-            onClick=${() => { setSheet(null); setMenuFolded(true); }} />
+        ${menuMode === "top" && !topFolded && html`<nav class="menubar only-wide" data-slot="menubar" aria-label="Меню">
+          ${shown && html`<${IconButton} icon="chevron-down" label="Свернуть меню" class="fold-menu" data-slot="fold-menu"
+            onClick=${() => { setSheet(null); setMenuFolded(true); }} />`}
           <button class="brand brand-home" data-slot="menubar-home" title="На главную: чат останется в списке"
             aria-label="На главную" onClick=${goHome}>White House</button>
           <span class="menubar-sections">
@@ -803,17 +819,18 @@ function App() {
             onClick=${assistantBusy ? openAssistantMark : openAssistant} />
           <${IconButton} icon="settings" label="Настройки" data-slot="menubar-settings" onClick=${() => openSettings()} />
         </nav>`}
-        <div class="topbar" data-slot="topbar" data-folded=${menuFolded ? "true" : "false"}
+        <div class="topbar" data-slot="topbar" data-folded=${(menuFolded && Boolean(shown)) ? "true" : "false"}
           data-home=${shown ? "false" : "true"} data-assistant-busy=${assistantBusy ? "true" : "false"}>
-          ${menuFolded && html`<span class="phone-folded" data-slot="phone-folded">
+          ${menuFolded && Boolean(shown) && html`<span class="phone-folded" data-slot="phone-folded">
             <${IconButton} icon="menu" label="Развернуть верхнюю панель" data-slot="phone-unfold" onClick=${() => setMenuFolded(false)} />
             <button class="brand brand-home icon-btn" data-slot="phone-folded-home" title="На главную: чат останется в списке"
               aria-label="На главную" onClick=${goHome}><${Icon} name="home" /></button>
             <${IconButton} icon="search" label="Поиск: в этом чате или во всех" data-slot="phone-folded-search" onClick=${openSearch} />
             <${IconButton} icon="settings" label="Настройки" data-slot="phone-folded-settings" onClick=${() => openSettings()} />
           </span>`}
-          ${menuFolded && html`<span class="menu-folded only-wide" data-slot="menu-folded">
-            <${IconButton} icon="menu" label="Развернуть меню" data-slot="unfold-menu" onClick=${() => setMenuFolded(false)} />
+          ${(topFolded || menuMode === "side") && html`<span class="menu-folded only-wide" data-slot="menu-folded">
+            <${IconButton} icon="menu" label=${menuMode === "side" && !menuFolded ? "Скрыть панель" : "Развернуть меню"}
+              data-slot="unfold-menu" onClick=${() => setMenuFolded(menuMode === "side" ? !menuFolded : false)} />
             <button class="brand brand-home icon-btn" data-slot="folded-home" title="На главную: чат останется в списке"
               aria-label="На главную" onClick=${goHome}><${Icon} name="home" /></button>
             <${IconButton} icon="search" label="Поиск: в этом чате или во всех" data-slot="folded-search" onClick=${openSearch} />

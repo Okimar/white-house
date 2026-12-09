@@ -35,7 +35,9 @@ export function BookPicker({ scope, target = null, title, hint, onError }) {
     const next = wanted ? [...on, id] : on.filter((x) => x !== id);
     setOn(next);
     try {
-      setOn((await api.put("/lorebook-uses", { scope, target, lorebook_ids: next })).lorebook_ids);
+      const saved = (await api.put("/lorebook-uses", { scope, target, lorebook_ids: next })).lorebook_ids;
+      const same = saved.length === next.length && saved.every((v, i) => v === next[i]);
+      if (!same) setOn(saved);
     } catch (e) { setOn(before); onError(e.message); }
   };
   return html`<fieldset class="book-picker" data-slot="book-picker">
@@ -353,61 +355,77 @@ export function LorebookSettings({ settings = {}, onChanged, onError }) {
       onChange=${(e) => save(key, clamp(e.target.value, max))} />
     <span class="hint">${hint}</span></label>`;
   return html`<div class="stack lore-settings" data-slot="lorebook-settings">
-    <h2>Включены везде</h2>
-    <${BookPicker} scope="global" title="Общие лорбуки — во всех чатах" onError=${onError}
-      hint="Лорбуки чата включаются в окне участников чата, лорбуки персонажа — в его карточке." />
+    <section class="settings-section stack">
+      <h2>Общие лорбуки</h2>
+      <${BookPicker} scope="global" title="Включены во всех чатах" onError=${onError}
+        hint="Отмеченные книги будут работать в любом чате. Лорбуки для одного чата включаются в его окне «Участники», а для одного персонажа — в его карточке." />
+    </section>
+
     ${values && html`
-    <h2>Сколько места занимают записи</h2>
-    <div class="param-grid">
-      ${field("budget_tokens", "Лимит, токенов", "Сколько места в запросе могут занять записи всех подключённых лорбуков", 1000000)}
-      ${field("budget_percent", "Или процент окна модели", "Если больше 0, лимит рассчитывается от окна модели в процентах (как в SillyTavern: 25%). Лимит в токенах используется, когда размер окна модели неизвестен", 100)}
-    </div>
-    <p class="hint">Если записи не помещаются в лимит токенов, первыми отпадают записи с меньшим «Порядком» (Order из SillyTavern, либо стоящие ниже в книге). Записи с правилом «не считать в лимите» отправляются всегда. Что именно вошло в запрос, можно увидеть в просмотре промпта (значок 👁 у ответа).</p>
-    <h2>Как ищутся записи</h2>
-    <div class="param-grid">
-      ${field("scan_messages", "Сообщений в поиске", "Сколько последних сообщений чата проверять на ключевые слова. В SillyTavern — 2. 0 — по сообщениям не искать, идут только постоянные записи", 1000)}
-      <label class="stack">Порог похожести
-        <input key=${"thr" + fieldRev} class="num" type="number" min="0" max="1" step="0.05" value=${search.threshold}
-          onChange=${(e) => saveSearch("threshold", Math.min(1, Math.max(0, Number(e.target.value) || 0)))} />
-        <span class="hint">От 0 до 1, для векторного поиска по смыслу: чем выше порог, тем ближе по теме должна быть запись. Общий с пузырями персонажей.</span></label>
-      ${field("recursion", "Шагов цепочки", "Сколько раз текст найденных записей может включить следующие записи. 0 — цепочки выключены, как в SillyTavern", 10)}
-    </div>
-    <label class="check" data-slot="lorebook-names">
-      <input type="checkbox" checked=${values.include_names} onChange=${(e) => save("include_names", e.target.checked)} />
-      Читать сообщения с именами</label>
-    <p class="hint">Ключ «Аня» найдётся и тогда, когда Аня сама пишет, но не называет себя: поиск видит «Аня: текст». Так делает SillyTavern.</p>
-    <label class="check" data-slot="lorebook-scan-notes">
-      <input type="checkbox" checked=${values.scan_notes} onChange=${(e) => save("scan_notes", e.target.checked)} />
-      Искать ключи и в заметках автора</label>
-    <p class="hint">Если включено, записи находятся и по словам из сработавших заметок автора, а не только из сообщений. В SillyTavern по умолчанию выключено.</p>
-    <label class="check" data-slot="lorebook-whole-words">
-      <input type="checkbox" checked=${values.whole_words} onChange=${(e) => save("whole_words", e.target.checked)} />
-      Английские ключи записей из SillyTavern — целыми словами</label>
-    <p class="hint">Как «Match whole words» в SillyTavern: ключ «kiss» не найдётся в «kisses». Русские ключи всё равно ищутся по корню. Наши собственные записи это не затрагивает.</p>
-    <h2>В каком порядке берутся записи</h2>
-    <ol class="hint lore-order">
-      <li>Лорбуки текущего чата.</li>
-      <li>Лорбуки вашего персонажа (персоны).</li>
-      <li>${STRATEGY_LINES[values.strategy] || STRATEGY_LINES.character_first}</li>
-    </ol>
-    <label class="stack" data-slot="lorebook-strategy">Персонажи или общие — кто раньше
-      <${Select} value=${values.strategy} onChange=${(e) => save("strategy", e.target.value)}>
-        <option value="character_first">Сначала лорбуки персонажей</option>
-        <option value="global_first">Сначала общие лорбуки</option>
-        <option value="evenly">Поровну, решает только «Порядок»</option>
-      </${Select}>
-      <span class="hint">Когда записи не помещаются в лимит, первыми отпадают книги из конца этого списка, а внутри книги — записи с меньшим «Порядком».</span></label>
-    <details class="conn-more lore-fold" data-slot="lorebook-more">
-      <summary>Тонкая настройка, как в SillyTavern</summary>
+    <section class="settings-section stack">
+      <h2>Сколько памяти можно потратить на лорбуки</h2>
+      <p class="hint">Во вкладке «Подключения» задаётся общий размер памяти чата (размер контекста). Здесь вы задаёте, какую часть этой памяти могут занимать лорбуки, чтобы они не вытеснили саму переписку.</p>
       <div class="param-grid">
-        ${field("budget_cap", "Потолок лимита, токенов", "Лимит из процента окна не будет больше этого числа. 0 — без потолка", 1000000)}
-        ${field("min_activations", "Найти не меньше записей", "Если по последним сообщениям нашлось меньше, поиск идёт глубже в чат, пока не найдёт столько. 0 — выключено", 100)}
-        ${field("min_depth_max", "Предел глубины, сообщений", "Для «Найти не меньше записей»: глубже этого числа сообщений не искать. 0 — до начала чата", 1000)}
+        ${field("budget_tokens", "Лимит в токенах", "Сколько максимум слов-токенов можно отдать под лорбуки. Работает, если доля ниже равна 0 или общий размер памяти модели не указан.", 1000000)}
+        ${field("budget_percent", "Или доля от общей памяти модели, %", "Какую часть общего контекста из вкладки «Подключения» выделить под лорбуки (обычно 20–25%). Если 0 — действует фиксированный лимит в токенах.", 100)}
       </div>
-      <label class="check" data-slot="lorebook-scoring">
-        <input type="checkbox" checked=${values.group_scoring} onChange=${(e) => save("group_scoring", e.target.checked)} />
-        Групповой счёт</label>
-      <p class="hint">Из записей одной группы остаётся та, у которой нашлось больше разных ключевых слов, а не случайная. Запись может задать это сама.</p>
+      <p class="hint">Если сработавших записей слишком много и все не помещаются в этот лимит, первыми убираются менее важные записи из нижней части книги. Записи с отметкой «не считать в лимите» добавляются всегда. Посмотреть, что именно попало в запрос, можно кнопкой 👁 у ответа.</p>
+    </section>
+
+    <section class="settings-section stack">
+      <h2>Как программа находит нужные записи</h2>
+      <div class="param-grid">
+        ${field("scan_messages", "Сколько последних сообщений проверять", "В скольких последних репликах чата искать ключевые слова. Например, 2–4 — проверяет только недавнее, 0 — включает только постоянные записи.", 1000)}
+        <label class="stack">Насколько точно должен совпадать смысл
+          <input key=${"thr" + fieldRev} class="num" type="number" min="0" max="1" step="0.05" value=${search.threshold}
+            onChange=${(e) => saveSearch("threshold", Math.min(1, Math.max(0, Number(e.target.value) || 0)))} />
+          <span class="hint">Число от 0 до 1 для умного поиска по смыслу: чем оно больше, тем точнее запись должна подходить к теме разговора. Эта настройка общая с карточками персонажей.</span></label>
+        ${field("recursion", "Глубина цепочки связей", "Если одна запись упоминает тему из другой записи, программа может подтянуть и её — это число задаёт, сколько таких шагов подряд разрешено. 0 — не искать по цепочке.", 10)}
+      </div>
+
+      <label class="check" data-slot="lorebook-names">
+        <input type="checkbox" checked=${values.include_names} onChange=${(e) => save("include_names", e.target.checked)} />
+        <span>Учитывать имена говорящих при поиске</span></label>
+      <p class="hint">Программа проверяет и имя автора сообщения. Если в книге есть ключ «Аня», он сработает, как только Аня заговорит — даже если её имя не написано внутри реплики.</p>
+
+      <label class="check" data-slot="lorebook-scan-notes">
+        <input type="checkbox" checked=${values.scan_notes} onChange=${(e) => save("scan_notes", e.target.checked)} />
+        <span>Искать ключевые слова также в заметках автора</span></label>
+      <p class="hint">Включает нужные записи из лорбука не только по тексту сообщений, но и по словам, встреченным в активных заметках автора.</p>
+
+      <label class="check" data-slot="lorebook-whole-words">
+        <input type="checkbox" checked=${values.whole_words} onChange=${(e) => save("whole_words", e.target.checked)} />
+        <span>Искать английские ключевые слова только целиком</span></label>
+      <p class="hint">Полезно для импортных книг на английском: ключ «cat» не сработает случайно внутри слова «catch». Для русских слов поиск по корню сохраняется.</p>
+
+      <h3>В каком порядке добавлять записи</h3>
+      <ol class="hint lore-order">
+        <li>Лорбуки этого чата.</li>
+        <li>Лорбуки вашего персонажа.</li>
+        <li>${STRATEGY_LINES[values.strategy] || STRATEGY_LINES.character_first}</li>
+      </ol>
+      <label class="stack" data-slot="lorebook-strategy">Какие лорбуки важнее при нехватке места
+        <${Select} value=${values.strategy} onChange=${(e) => save("strategy", e.target.value)}>
+          <option value="character_first">Сначала лорбуки персонажей</option>
+          <option value="global_first">Сначала общие лорбуки</option>
+          <option value="evenly">Поровну: решает важность каждой записи</option>
+        </${Select}>
+        <span class="hint">Когда память под лорбуки заканчивается, первыми не помещаются записи из книг в конце очереди.</span></label>
+    </section>
+
+    <details class="settings-details lore-fold" data-slot="lorebook-more">
+      <summary>Дополнительные правила отбора</summary>
+      <div class="stack" style="margin-top: 8px;">
+        <div class="param-grid">
+          ${field("budget_cap", "Жёсткий потолок памяти, токенов", "Даже если задана доля в процентах и модель с очень большим окном памяти, лорбуки не займут больше этого числа токенов. 0 — без ограничения.", 1000000)}
+          ${field("min_activations", "Минимум записей за ход", "Если в последних сообщениях почти ничего не нашлось, программа посмотрит чуть дальше вглубь переписки, пока не наберёт столько записей. 0 — отключено.", 100)}
+          ${field("min_depth_max", "Насколько глубоко искать недостающие записи", "Сколько старых сообщений можно просмотреть, пытаясь набрать минимум записей выше. 0 — проверять до самого начала чата.", 1000)}
+        </div>
+        <label class="check" data-slot="lorebook-scoring">
+          <input type="checkbox" checked=${values.group_scoring} onChange=${(e) => save("group_scoring", e.target.checked)} />
+          <span>Выбирать самую подходящую запись из группы по числу совпадений</span></label>
+        <p class="hint">Если несколько записей объединены в одну группу выбора, в чат попадёт та, у которой в переписке встретилось больше ключевых слов, а не случайная.</p>
+      </div>
     </details>`}
   </div>`;
 }
@@ -415,5 +433,5 @@ export function LorebookSettings({ settings = {}, onChanged, onError }) {
 const STRATEGY_LINES = {
   character_first: "Лорбуки персонажей чата, затем общие (включённые везде).",
   global_first: "Общие лорбуки (включённые везде), затем лорбуки персонажей чата.",
-  evenly: "Лорбуки персонажей и общие вместе: между ними решает «Порядок» записи.",
+  evenly: "Лорбуки персонажей и общие вместе: выбираются самые важные записи.",
 };

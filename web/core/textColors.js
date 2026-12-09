@@ -16,6 +16,46 @@ export function textColorRules(settings) {
   return list.filter((r) => r && r.on !== false && r.open && r.close);
 }
 
+function findClose(text, start, rule) {
+  const after = start + rule.open.length;
+  const firstClose = text.indexOf(rule.close, after);
+  if (firstClose === -1) return -1;
+  if (rule.open === rule.close) return firstClose + rule.close.length;
+
+  // Balance nested opens when open/close differ, then absorb stray trailing closes in the same paragraph.
+  let pos = after;
+  let depth = 1;
+  let matchedEnd = -1;
+  while (pos < text.length) {
+    const nextOpen = text.indexOf(rule.open, pos);
+    const nextClose = text.indexOf(rule.close, pos);
+    if (nextClose === -1) break;
+    if (nextOpen !== -1 && nextOpen < nextClose) {
+      depth += 1;
+      pos = nextOpen + rule.open.length;
+    } else {
+      depth -= 1;
+      pos = nextClose + rule.close.length;
+      if (depth === 0) {
+        matchedEnd = pos;
+        break;
+      }
+    }
+  }
+  if (matchedEnd === -1) matchedEnd = firstClose + rule.close.length;
+
+  let paraEnd = text.indexOf("\n", matchedEnd);
+  if (paraEnd === -1) paraEnd = text.length;
+  const nextOpen = text.indexOf(rule.open, matchedEnd);
+  const limit = nextOpen !== -1 && nextOpen < paraEnd ? nextOpen : paraEnd;
+  while (true) {
+    const extraClose = text.indexOf(rule.close, matchedEnd);
+    if (extraClose === -1 || extraClose + rule.close.length > limit) break;
+    matchedEnd = extraClose + rule.close.length;
+  }
+  return matchedEnd;
+}
+
 // text -> the same text as strings and coloured <span>s (or the text itself when nothing matches)
 export function colorize(text, rules) {
   if (!text || !rules || !rules.length) return text;
@@ -27,9 +67,9 @@ export function colorize(text, rules) {
     for (const rule of rules) {
       const start = text.indexOf(rule.open, at);
       if (start === -1 || (best && start >= best.start)) continue;
-      const end = text.indexOf(rule.close, start + rule.open.length);
+      const end = findClose(text, start, rule);
       if (end === -1) continue;
-      best = { start, end: end + rule.close.length, rule };
+      best = { start, end, rule };
     }
     if (!best) break;
     if (best.start > plain) out.push(text.slice(plain, best.start));
