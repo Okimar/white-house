@@ -23,7 +23,8 @@ import { CharacterEditor } from "./components/CharacterEditor.js";
 import { PromptView } from "./components/PromptView.js";
 import { MessageNotes, Notes, NotesByNumbers } from "./components/Notes.js";
 import { ROLES } from "./components/roles.js";
-import { pluginNotice, setPluginEnv, statusChips, syncPlugins, usePluginUi } from "./core/plugins.js";
+import { pluginNotice, runPluginComposerButton, runPluginMessageButton, setPluginEnv, statusChips, syncPlugins, usePluginUi } from "./core/plugins.js";
+import { disabledPluginHints } from "./core/pluginHints.js";
 import { PanelButtons, Panels } from "./components/PluginTree.js";
 import { PluginWindows, StatusChips, WindowButtons } from "./components/PluginWindow.js";
 import { PluginAsks } from "./components/Plugins.js";
@@ -31,7 +32,7 @@ import { Assistant } from "./components/Assistant.js";
 import { Search } from "./components/Search.js";
 import { BackupWarning } from "./components/Backups.js";
 import { Icon, IconButton } from "./components/Icon.js";
-import { MenuButton } from "./components/Menu.js";
+import { MenuButton, openMenu } from "./components/Menu.js";
 import { DialogHost, ask, askText } from "./components/Dialogs.js";
 import { EmptyNote, Pending } from "./components/State.js";
 import { dismiss, notify, subscribe } from "./core/notify.js";
@@ -75,11 +76,22 @@ function App() {
   const [chatsLoaded, setChatsLoaded] = useState(false); // the chat list really came from the server
   // Reading mode (this device): only the text. Bars, the chat's buttons and the old messages' headers are gone; the
   // last message keeps its «…» and pinned buttons; the message box hides under an arrow and slides out on a tap.
+  const READING_HINT_KEY = "tavern.readingHintSeen";
   const [reading, setReading] = useState(() => store.get("tavern.reading") === "1");
   const [writeOpen, setWriteOpen] = useState(false);
   // The way out, shown like a reader's bar: for a few seconds when the mode starts and after a tap on the text.
   const [exitHint, setExitHint] = useState(false);
   const exitTimer = useRef(null);
+  const [readingHint, setReadingHint] = useState(false);
+  const readingHintTimer = useRef(null);
+  const dismissReadingHint = () => { clearTimeout(readingHintTimer.current); setReadingHint(false); };
+  const maybeShowReadingHint = () => {
+    if (store.get(READING_HINT_KEY) === "1") return;
+    store.set(READING_HINT_KEY, "1");
+    clearTimeout(readingHintTimer.current);
+    setReadingHint(true);
+    readingHintTimer.current = setTimeout(() => setReadingHint(false), 8000);
+  };
   const flashExit = (ms = 3000) => {
     clearTimeout(exitTimer.current);
     setExitHint(true);
@@ -89,7 +101,8 @@ function App() {
     const apply = () => {
       setReading(on);
       setWriteOpen(false);
-      if (on) { store.set("tavern.reading", "1"); flashExit(4000); } else { store.del("tavern.reading"); setExitHint(false); }
+      if (on) { store.set("tavern.reading", "1"); flashExit(4000); maybeShowReadingHint(); }
+      else { store.del("tavern.reading"); setExitHint(false); dismissReadingHint(); }
     };
     // The two looks blend into each other (the browser's view transition) instead of jumping; where the browser has
     // none, or motion is reduced, the switch is immediate.
@@ -102,6 +115,7 @@ function App() {
   // else it slides back up.
   const pullTop = useRef(null);
   const topStart = (e) => {
+    dismissReadingHint();
     const bar = document.querySelector(".main .topbar");
     if (!bar) return;
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) { /* moves still come */ }
@@ -134,6 +148,7 @@ function App() {
   const drag = useRef(null);
   const noBrowserGesture = (e) => { if (e.cancelable) e.preventDefault(); }; // no page scroll / pull-to-refresh
   const dragStart = (e) => {
+    dismissReadingHint();
     const box = document.querySelector(".composer");
     if (!box) return;
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) { /* no capture: moves still come */ }
@@ -162,7 +177,7 @@ function App() {
     setTimeout(() => { d.box.style.transform = ""; d.box.style.visibility = ""; }, 260);
     if (open) setWriteOpen(true);
   };
-  useEffect(() => { if (reading) flashExit(4000); }, []); // opened in reading mode: show once how to leave it
+  useEffect(() => { if (reading) { flashExit(4000); maybeShowReadingHint(); } }, []); // opened in reading mode: show once how to leave it
   // In reading mode with the strip away, a tap on the text shows the way out for a moment.
   useEffect(() => {
     if (!reading || writeOpen) return undefined;
@@ -239,7 +254,7 @@ function App() {
   const [searchResults, setSearchResults] = useState(null);
   const [jumpTo, setJumpTo] = useState(null); // { id } of the found message being shown
   const foundTimer = useRef(null);
-  const [branchResults, setBranchResults] = useState(null);
+  const [branchNotice, setBranchNotice] = useState(null); // { prevLeafId } after starting a new branch
   const [selecting, setSelecting] = useState(false); // checkbox mode for changing roles in bulk
   const [selected, setSelected] = useState(() => new Set());
   const [bulkRole, setBulkRole] = useState("user");
@@ -276,10 +291,10 @@ function App() {
   const regexShown = useRegexDisplay(chatId, chat.messages, chat.streams); // regex rules for the screen (stage 11)
 
   // Plugins: the list (their web parts load from it) and the app-wide event stream for their questions.
-  const loadPlugins = () => api.get("/plugins").then((d) => {
+  const loadPlugins = () => api.get("/plugins").then(async (d) => {
     setPlugins(d);
     setAsks(d.asks);
-    syncPlugins(d.plugins);
+    await syncPlugins(d.plugins);
   }).catch((e) => onError(e.message));
   const loadBackupStatus = () => api.get("/backups/status").then(setBackupStatus).catch(() => {});
   useEffect(() => {
@@ -547,7 +562,7 @@ function App() {
   // Search, branch and selection panels belong to one chat; the reply role is remembered per chat.
   useEffect(() => {
     setSearchResults(null);
-    setBranchResults(null);
+    setBranchNotice(null);
     setSelecting(false);
     setSelected(new Set());
     setNumbers("");
@@ -572,10 +587,20 @@ function App() {
     setNumbers("");
   };
 
-  const openBranches = async (messageId) => {
+  const openBranchMenu = async (message, anchor, currentNextId) => {
     try {
-      const result = await chat.branches(messageId);
-      setBranchResults({ messageId, branches: result.branches });
+      const { branches } = await chat.branches(message.id);
+      if (!branches || !branches.length) return;
+      openMenu(anchor, branches.map((b, i) => {
+        const active = b.id === currentNextId;
+        const preview = (b.content || "").replace(/\s+/g, " ").trim().slice(0, 60) || "Пустое сообщение";
+        return {
+          icon: active ? "check" : "git-branch",
+          label: `${active ? "Текущая: " : `Ветка ${i + 1}: `}${preview}`,
+          disabled: active,
+          onClick: () => selectBranch(b.id),
+        };
+      }));
     } catch (e) {
       onError(e.message);
     }
@@ -583,7 +608,7 @@ function App() {
 
   // Switches to the branch through this message (and its newest continuation).
   const selectBranch = async (messageId) => {
-    setBranchResults(null);
+    setBranchNotice(null);
     setSearchResults(null);
     await chat.selectBranch(messageId);
   };
@@ -618,8 +643,9 @@ function App() {
   }, [pendingFound, chat.chat && chat.chat.id]);
 
   const branchFrom = async (messageId) => {
-    setBranchResults(null);
+    const prevLeafId = lastId && lastId !== messageId ? lastId : null;
     await chat.branchFrom(messageId);
+    setBranchNotice(prevLeafId ? { prevLeafId } : null);
   };
 
   const renameChat = async (id, title) => {
@@ -633,6 +659,9 @@ function App() {
   };
 
   const lastId = chat.messages.length ? chat.messages[chat.messages.length - 1].id : null;
+  const visibleMessages = chat.messages.filter((m) => !m.hidden);
+  const nextIdById = new Map();
+  for (let i = 0; i < visibleMessages.length - 1; i += 1) nextIdById.set(visibleMessages[i].id, visibleMessages[i + 1].id);
   const avatar = character && character.avatar ? `/api/characters/${character.id}/avatar` : null;
   // Each reply shows the avatar of the character who wrote it (a chat may have many).
   const avatarOf = (m) => {
@@ -646,6 +675,25 @@ function App() {
   for (const n of attached) (notesOf[n.message_id] ||= []).push(n);
   const lastDepth = chat.messages.length ? chat.messages[chat.messages.length - 1].depth : 0;
   const textColors = textColorRules(settings); // «Цветной текст»: "quotes" and the person's own marks
+  const disabledHints = disabledPluginHints(plugins, settings);
+  const enablePluginHint = async (hint, { message } = {}) => {
+    if (!(await ask(hint.title, { ok: "Включить", hint: hint.hint }))) return;
+    try {
+      await api.post(`/plugins/${hint.id}/enable`, {});
+      await loadPlugins();
+      if (hint.id === "translate" && message) {
+        await runPluginMessageButton("translate", message);
+      } else if (hint.id === "memory" || hint.id === "dice") {
+        await runPluginComposerButton(hint.id);
+      } else if (hint.id === "thoughts" && chatId) {
+        await api.put(`/chats/${chatId}/meta`, { generator: "thoughts" });
+        await chat.refreshInfo();
+        notify("«Дерево мыслей» включено для этого чата", "ok");
+      }
+    } catch (e) {
+      onError(e.message);
+    }
+  };
   const renderItem = (m) => html`<${Message} message=${m} notes=${notesOf[m.id]} showHidden=${showHidden}
     notesOpen=${notesOpen[m.id]} age=${lastDepth - m.depth}
     onNotesOpen=${(id, open) => setNotesOpen((o) => ({ ...o, [id]: open }))}
@@ -659,10 +707,11 @@ function App() {
     textColors=${textColors} reading=${reading} onExitReading=${() => setReadingMode(false)}
     shownThinking=${regexShown.thinking ? regexShown.thinking(m, chat.streams[m.id] ? chat.streams[m.id].thinking : null) : null}
     onRegexUndo=${(id) => api.post(`/regex/messages/${id}/original`).then(() => chat.reload()).catch((e) => onError(e.message))}
-    busy=${chat.running} isLast=${m.id === lastId} found=${jumpTo && jumpTo.id === m.id}
+    busy=${chat.running} isLast=${m.id === lastId} nextMessageId=${nextIdById.get(m.id) || null} found=${jumpTo && jumpTo.id === m.id}
     selecting=${selecting} selected=${selected.has(m.id)} onSelect=${toggleSelected} onRole=${chat.setRoles}
     onEdit=${chat.edit} onSwipe=${chat.swipe} onRemove=${chat.remove} onRemoveSwipe=${chat.removeSwipe} onRegenerate=${(m) => (m.role === "user" ? chat.continue("assistant") : chat.regenerate())} onContinueMessage=${chat.continueMessage}
-    onBranches=${openBranches} onPrompt=${setPromptOf}
+    onBranchFrom=${branchFrom} onOpenBranchMenu=${openBranchMenu} onPrompt=${setPromptOf}
+    disabledHints=${disabledHints} onEnableHint=${enablePluginHint}
     onExclude=${(id, on) => api.put(`/messages/${id}`, { exclude_from_prompt: on }).then(() => chat.reload())
       .catch((e) => onError(e.message))} />`;
 
@@ -703,6 +752,9 @@ function App() {
         onClick: () => setChatView(next === general ? "" : next) };
     })(),
     { icon: "download", label: "Скачать чат", href: `/api/chats/${chatId}/export.jsonl` },
+    ...disabledHints.filter((h) => h.place === "chat_menu" || h.alsoChatMenu).map((h) => ({
+      icon: h.icon, emoji: true, label: h.label, muted: true, onClick: () => enablePluginHint(h),
+    })),
   ].filter((item) => !item.phone || window.matchMedia("(max-width: 720px)").matches);
   const onTitleClick = async () => {
     if (!shown || !chat.chat) return;
@@ -751,7 +803,8 @@ function App() {
             onClick=${assistantBusy ? openAssistantMark : openAssistant} />
           <${IconButton} icon="settings" label="Настройки" data-slot="menubar-settings" onClick=${() => openSettings()} />
         </nav>`}
-        <div class="topbar" data-slot="topbar" data-folded=${menuFolded ? "true" : "false"}>
+        <div class="topbar" data-slot="topbar" data-folded=${menuFolded ? "true" : "false"}
+          data-home=${shown ? "false" : "true"} data-assistant-busy=${assistantBusy ? "true" : "false"}>
           ${menuFolded && html`<span class="phone-folded" data-slot="phone-folded">
             <${IconButton} icon="menu" label="Развернуть верхнюю панель" data-slot="phone-unfold" onClick=${() => setMenuFolded(false)} />
             <button class="brand brand-home icon-btn" data-slot="phone-folded-home" title="На главную: чат останется в списке"
@@ -820,7 +873,7 @@ function App() {
                     onClick=${() => chat.continue("assistant")}>Начать беседу</button>
                 </div>`}
               <//></div>`}
-            <${VirtualList} items=${chat.messages.filter((m) => !m.hidden)} renderItem=${renderItem}
+            <${VirtualList} items=${visibleMessages} renderItem=${renderItem}
               onReachTop=${chat.loadOlder} resetKey=${chatId} jumpTo=${jumpTo}
               layoutKey=${`${chatView}|${reading ? "read" : ""}|${settings.chat_density || ""}|${settings.chat_font_size || ""}`}
               stickTo=${(chat.messages.find((m) => m.pending) || {}).vkey || null}
@@ -834,22 +887,22 @@ function App() {
                 const extend = last && last.role === "assistant";
                 return (extend || cast.length !== 1) && html`<button class="chat-action-main" data-slot="continue-button"
                   disabled=${chat.running}
-                  onClick=${() => (extend ? chat.continueMessage() : chat.continue("assistant"))}
+                  onClick=${() => { setBranchNotice(null); return extend ? chat.continueMessage() : chat.continue("assistant"); }}
                   title=${extend ? "Модель допишет свой последний ответ с того места, где он оборвался (Continue в SillyTavern)"
                     : "Модель ответит на ваше сообщение"}>${extend ? "Дописать" : "Ответить"}</button>`;
               })()}
-              ${cast.length > 1 && html`<button data-slot="talk-button" disabled=${chat.running} onClick=${() => chat.talk()}
+              ${cast.length > 1 && html`<button data-slot="talk-button" disabled=${chat.running} onClick=${() => { setBranchNotice(null); chat.talk(); }}
                 title="Персонажи отвечают друг другу сами, пока не наберётся предел из «Кто говорит» или пока вы не нажмёте «Стоп»">Пусть поговорят</button>`}
               <div class="speakers" data-slot="speakers" role="group" aria-label="Кто напишет следующее сообщение">
                 <span class="muted">Ответит:</span>
                 ${cast.map((m) => html`<button key=${m.character_id} class=${m.muted ? "muted-member" : ""}
-                  disabled=${chat.running} onClick=${() => chat.continue("assistant", m.character_id)}
+                  disabled=${chat.running} onClick=${() => { setBranchNotice(null); chat.continue("assistant", m.character_id); }}
                   title=${`Пусть ответит ${m.name}` + (m.muted ? " (молчит, но ответит, раз просите)" : "")}>
                   ${m.has_avatar && html`<img class="speaker-avatar" src=${`/api/characters/${m.character_id}/avatar`} alt="" />`}
                   ${m.name}</button>`)}
-                <button data-slot="narrator-button" disabled=${chat.running} onClick=${() => chat.continue("system")}
+                <button data-slot="narrator-button" disabled=${chat.running} onClick=${() => { setBranchNotice(null); chat.continue("system"); }}
                   title="Модель напишет сообщение от рассказчика (роль «Система»), не от персонажа">Рассказчик</button>
-                <button data-slot="impersonate-button" disabled=${chat.running} onClick=${() => chat.continue("user")}
+                <button data-slot="impersonate-button" disabled=${chat.running} onClick=${() => { setBranchNotice(null); chat.continue("user"); }}
                   title="Модель напишет следующую реплику за вас (impersonate в SillyTavern)">За меня</button>
               </div>
               ${selecting && html`<div class="bulk-roles" role="group" aria-label="Смена ролей у нескольких сообщений">
@@ -879,17 +932,12 @@ function App() {
                   onClick=${() => showFound(m)}><span class="msg-num">${m.depth + 1}</span>
                   ${!m.on_path && html`<${Icon} name="git-branch" />`} <span class="result-text">${m.content.slice(0, 80)}</span></button>`)}
               </div>`}
-              ${branchResults && html`<div class="branch-results" data-slot="branch-results">
-                <div class="panel-head"><strong>Ветки: ${branchResults.branches.length}</strong>
-                  <span class="spacer"></span>
-                  <${IconButton} icon="x" label="Закрыть" onClick=${() => setBranchResults(null)} /></div>
-                ${!branchResults.branches.length && branchResults.messageId === lastId && html`<span class="branch-hint muted">
-                  У последнего сообщения других веток нет. Чтобы начать ветку, откройте «Ветки» у более раннего сообщения.</span>`}
-                ${branchResults.branches.map((m) => html`<button key=${m.id} class="result-line" disabled=${chat.running}
-                  onClick=${() => selectBranch(m.id)}><span class="result-text">${m.content.slice(0, 80)}</span></button>`)}
-                ${branchResults.messageId !== lastId && html`<button class="primary" data-slot="branch-from-here"
-                  disabled=${chat.running} onClick=${() => branchFrom(branchResults.messageId)}>Новая ветка отсюда</button>
-                  <span class="branch-hint muted">Чат продолжится от этого сообщения. Всё, что было после него, останется в старой ветке, она будет в этом же списке.</span>`}
+              ${branchNotice && html`<div class="branch-banner" data-slot="branch-banner" role="status">
+                <span>Новая ветка. Прежняя сохранена</span>
+                <button type="button" class="branch-banner-action" disabled=${chat.running}
+                  onClick=${() => selectBranch(branchNotice.prevLeafId)}>Вернуться</button>
+                <span class="spacer"></span>
+                <${IconButton} icon="x" label="Закрыть подсказку" onClick=${() => setBranchNotice(null)} />
               </div>`}
             </div>
             <div class="reading-dock" data-slot="reading-dock">
@@ -908,9 +956,15 @@ function App() {
               onPointerUp=${() => dragEnd(false)} onPointerCancel=${() => dragEnd(true)}
               onClick=${(e) => { if (e.detail === 0) setWriteOpen(true); /* keyboard: Enter / Space */ }}>
               <span class="reading-handle" aria-hidden="true"></span></button>`}
+            ${reading && readingHint && html`<div class="reading-hint" data-slot="reading-hint" role="status">
+              <span>Сверху вниз — выйти. Снизу вверх — написать</span>
+              <button type="button" onClick=${dismissReadingHint}>Понятно</button>
+            </div>`}
             <${Composer} running=${chat.running}
               rows=${settings.chat_density === "roomy" ? 2 : 1}
+              disabledHints=${disabledHints} onEnableHint=${enablePluginHint}
               onSend=${(text, images) => {
+                setBranchNotice(null);
                 if (reading) setWriteOpen(false); // in reading mode the box slides away after sending
                 if (isCommand(text) && !images.length) return runCommand(text);
                 emit("send", { text });

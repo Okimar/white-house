@@ -76,8 +76,9 @@ function MarkMenu({ mark, layer, onClose }) {
   </div>`;
 }
 
-export function Composer({ running, disabled, onSend, onStop, onError, rows = 2 }) {
+export function Composer({ running, disabled, onSend, onStop, onError, rows = 2, disabledHints = [], onEnableHint = null }) {
   const plugins = usePluginUi(); // buttons plugins put beside the message box
+  const compHints = onEnableHint ? disabledHints.filter((h) => h.place === "composer") : [];
   const [text, setText] = useState("");
   const [images, setImages] = useState([]); // picture names in the library
   const [uploading, setUploading] = useState(false);
@@ -320,6 +321,11 @@ export function Composer({ running, disabled, onSend, onStop, onError, rows = 2 
           type="button" class="attach icon-btn" data-slot="composer-plugin-button" data-plugin=${b.owner}
           title=${resolve(b.title)} aria-label=${resolve(b.title)}
           disabled=${disabled || running} onClick=${() => b.onClick()}>${resolve(b.icon)}</button>`)}
+        ${compHints.map((h) => html`<button key=${"hint-" + h.id} type="button" class="attach icon-btn plugin-off"
+          data-slot="composer-plugin-hint" data-plugin=${h.id}
+          title=${h.label + " (выключено — нажмите, чтобы включить)"}
+          aria-label=${h.label + " (включить дополнение)"}
+          disabled=${disabled || running} onClick=${() => onEnableHint(h)}>${h.icon}</button>`)}
         <input ref=${picker} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden
           onChange=${(e) => { attach(e.target.files); e.target.value = ""; }} />
       </div>

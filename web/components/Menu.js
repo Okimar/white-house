@@ -93,11 +93,11 @@ function Panel({ anchor, items, onClose }) {
   return html`<div ref=${panel} class="menu" data-slot="menu" role="menu" aria-orientation="vertical"
     aria-label=${anchor.getAttribute("aria-label") || "Меню"} tabindex="-1">
     ${items.filter(Boolean).map((item, i) => (item.href
-      ? html`<a key=${i} role="menuitem" class=${item.danger ? "danger-text" : ""} href=${item.href}
+      ? html`<a key=${i} role="menuitem" class=${(item.danger ? "danger-text" : "") + (item.muted ? " muted-item" : "")} href=${item.href}
           download=${item.download} title=${item.title || item.label} onClick=${onClose}>${body(item)}</a>`
       : html`<button key=${i} type="button" role="menuitem" disabled=${item.disabled}
           aria-disabled=${item.disabled ? "true" : undefined}
-          class=${item.danger ? "danger-text" : ""} title=${item.title || item.label}
+          class=${(item.danger ? "danger-text" : "") + (item.muted ? " muted-item" : "")} title=${item.title || item.label}
           onClick=${() => { onClose(); item.onClick(); }}>${body(item)}</button>`))}
   </div>`;
 }

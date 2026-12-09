@@ -79,10 +79,10 @@ function NoteCard({ note, onHide }) {
 }
 
 export function Message({ message, notes = [], showHidden, notesOpen, notesDisplay = "few", age = 0, avatar,
-  streamText, streamThinking, busy, isLast, found, selecting, selected, onSelect, onRole, onEdit, onSwipe, onRemove, onRegenerate, onContinueMessage,
-  onBranches, onPrompt, onExclude, onNotesOpen, onOpenNotes, spend, thinkingDisplay = "folded",
+  streamText, streamThinking, busy, isLast, nextMessageId = null, found, selecting, selected, onSelect, onRole, onEdit, onSwipe, onRemove, onRegenerate, onContinueMessage,
+  onBranchFrom, onOpenBranchMenu, onPrompt, onExclude, onNotesOpen, onOpenNotes, spend, thinkingDisplay = "folded",
   actionsMode = "menu", pinned = DEFAULT_PINNED, shown = null, shownThinking = null, textColors = null, reading = false,
-  onExitReading = null, onRegexUndo, onRemoveSwipe }) {
+  onExitReading = null, onRegexUndo, onRemoveSwipe, disabledHints = [], onEnableHint = null }) {
   const plugins = usePluginUi(); // buttons and lines added by plugins (core/plugins.js)
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [editing, setEditing] = useState(null); // draft text while editing
@@ -152,7 +152,7 @@ export function Message({ message, notes = [], showHidden, notesOpen, notesDispl
     },
     regenerate: { onClick: () => onRegenerate(message) },
     continue_message: { onClick: () => onContinueMessage && onContinueMessage() },
-    branches: { disabled: busy, onClick: () => onBranches(message.id) },
+    branches: { disabled: busy, onClick: () => onBranchFrom && onBranchFrom(message.id) },
     prompt: { onClick: () => onPrompt(message) },
     exclude: {
       disabled: busy, label: excluded ? "Вернуть модели" : "Скрыть от модели", pressed: excluded,
@@ -179,11 +179,13 @@ export function Message({ message, notes = [], showHidden, notesOpen, notesDispl
   };
   const available = MESSAGE_ACTIONS.map((a) => a.id).filter((id) => (id !== "regenerate" || canRegenerate)
     && (id !== "continue_message" || (canRegenerate && Boolean(message.content)))
+    && (id !== "branches" || !isLast)
     && (id !== "delete_swipe" || (message.swipe_count > 1 && Boolean(onRemoveSwipe))));
   const status = [excluded && "exclude", notes.length > 0 && "notes"].filter(Boolean);
   const { bar, menu } = splitActions(available, { mode: actionsMode, pinned, status });
   const describe = (id) => ({ ...MESSAGE_ACTIONS.find((a) => a.id === id), ...actions[id] });
   const pluginButtons = streaming || pending ? [] : plugins.messageButtons;
+  const msgHints = streaming || pending || !onEnableHint ? [] : disabledHints.filter((h) => h.place === "message");
   const titleOf = (b) => (typeof b.title === "function" ? b.title(message) : b.title);
   const pluginMenu = streaming || pending ? [] : messageMenuItems(message);
   const menuItems = () => [
@@ -191,6 +193,9 @@ export function Message({ message, notes = [], showHidden, notesOpen, notesDispl
     ...pluginMenu.map((m) => ({ icon: m.icon || "", emoji: true, label: m.label, onClick: () => m.onClick(message) })),
     ...(actionsMode === "always" ? [] : pluginButtons.map((b) => ({
       icon: b.icon, emoji: true, label: titleOf(b), onClick: () => b.onClick(message),
+    }))),
+    ...(actionsMode === "always" ? [] : msgHints.map((h) => ({
+      icon: h.icon, emoji: true, label: h.label, muted: true, onClick: () => onEnableHint(h, { message }),
     }))),
     // reading mode has no bars: its way out is here, on the last message
     ...(reading && isLast && onExitReading ? [{ icon: "book-open", label: "Выйти из режима чтения", onClick: onExitReading }] : []),
@@ -241,6 +246,14 @@ export function Message({ message, notes = [], showHidden, notesOpen, notesDispl
                 onClick=${() => (makesNew ? onRegenerate(message) : onSwipe(message.id, message.active_swipe + 1))} />`;
             })()}
           </span>`}
+        ${(() => {
+          const bc = message.branch_count || 0;
+          const showBranchBadge = !pending && !streaming && (bc > 1 || (isLast && bc >= 1));
+          return showBranchBadge && html`<button type="button" class="branch-badge" data-slot="message-branches"
+            disabled=${busy} aria-haspopup="menu" aria-label=${`Ветки после этого сообщения: ${bc}`}
+            title="Выбрать ветку" onClick=${(e) => onOpenBranchMenu && onOpenBranchMenu(message, e.currentTarget, nextMessageId)}>
+            <${Icon} name="git-branch" /><span>${bc}</span></button>`;
+        })()}
         <span class="spacer"></span>
         ${editing === null && !streaming && html`<span class="msg-actions" data-slot="message-actions"
           role="toolbar" aria-label="Действия с сообщением"
@@ -255,7 +268,11 @@ export function Message({ message, notes = [], showHidden, notesOpen, notesDispl
           ${actionsMode === "always" && pluginButtons.map((b, i) => html`<button key=${b.owner + i} type="button"
             class="icon-btn" data-slot="message-plugin-button" data-plugin=${b.owner} title=${titleOf(b)}
             aria-label=${titleOf(b)} onClick=${() => b.onClick(message)}>${b.icon}</button>`)}
-          ${(menu.length > 0 || pluginMenu.length > 0 || (actionsMode !== "always" && pluginButtons.length > 0)
+          ${actionsMode === "always" && msgHints.map((h) => html`<button key=${"hint-" + h.id} type="button"
+            class="icon-btn plugin-off" data-slot="message-plugin-hint" data-plugin=${h.id}
+            title=${h.label + " (выключено)"} aria-label=${h.label + " (включить дополнение)"}
+            onClick=${() => onEnableHint(h, { message })}>${h.icon}</button>`)}
+          ${(menu.length > 0 || pluginMenu.length > 0 || (actionsMode !== "always" && (pluginButtons.length > 0 || msgHints.length > 0))
             || (reading && isLast && onExitReading)) && html`<${MenuButton}
             label="Действия с сообщением" data-slot="message-menu" items=${menuItems} />`}
         </span>`}

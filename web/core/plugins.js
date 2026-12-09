@@ -202,16 +202,21 @@ async function load(p) {
 }
 
 // Bring the loaded web parts in line with the list from /api/plugins.
-export async function syncPlugins(plugins) {
-  current.clear();
-  for (const p of plugins) current.set(p.id, p);
-  if (SAFE_MODE) return;
-  const active = new Map(plugins.filter((p) => p.active && (p.web || p.style)).map((p) => [p.id, p]));
-  for (const [id, entry] of [...loaded]) {
-    if (!active.has(id) || active.get(id).hash !== entry.hash) unload(id);
-  }
-  for (const p of active.values()) if (!loaded.has(p.id)) await load(p);
-  changed();
+// Serialized so concurrent calls (e.g. SSE notice + explicit enable) wait for module import and setup().
+let syncQueue = Promise.resolve();
+export function syncPlugins(plugins) {
+  syncQueue = syncQueue.then(async () => {
+    current.clear();
+    for (const p of plugins) current.set(p.id, p);
+    if (SAFE_MODE) return;
+    const active = new Map(plugins.filter((p) => p.active && (p.web || p.style)).map((p) => [p.id, p]));
+    for (const [id, entry] of [...loaded]) {
+      if (!active.has(id) || active.get(id).hash !== entry.hash) unload(id);
+    }
+    for (const p of active.values()) if (!loaded.has(p.id)) await load(p);
+    changed();
+  }).catch(() => {});
+  return syncQueue;
 }
 
 // Footer lines plugins add under a message (plain text).
@@ -268,4 +273,14 @@ export function statusChips() {
     if (item) out.push({ owner: s.owner, ...item });
   }
   return out;
+}
+
+export function runPluginMessageButton(ownerId, message) {
+  const btn = ui.messageButtons.find((b) => b.owner === ownerId);
+  return btn ? btn.onClick(message) : undefined;
+}
+
+export function runPluginComposerButton(ownerId) {
+  const btn = ui.composerButtons.find((b) => b.owner === ownerId);
+  return btn ? btn.onClick() : undefined;
 }

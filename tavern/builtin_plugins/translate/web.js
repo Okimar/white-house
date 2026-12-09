@@ -2,7 +2,7 @@
 // Translations of the open chat are loaded once per chat and after each finished reply
 // (with "Сразу переводить новые ответы" on, the server translated it meanwhile).
 export default function setup(t) {
-  let chatId = null;
+  let chatId = t.chatId();
   let kept = {};             // "<message id>:<version>" -> {text, to}
   const hidden = new Set();  // translations the user folded with 🌐
   const busy = new Set();
@@ -52,4 +52,5 @@ export default function setup(t) {
     const entry = kept[key];
     return entry && !hidden.has(key) ? `🌐 ${entry.text}` : null;
   });
+  if (chatId) load();
 }

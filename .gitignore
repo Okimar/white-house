@@ -29,3 +29,4 @@ SillyTavern/
 
 # progress notes of agents (survive a cut connection), never committed
 /.work/
+/.agents/

@@ -56,37 +56,51 @@ export function useGroups(kind, onError = () => {}) {
 
 // A bubble is as wide as its text (between BUB_MIN and BUB_MAX), so a one-letter name is a small bubble.
 const BUB_H = H; // a finger-sized height
+const BUB_H_SUB = 60; // two-line chat bubble (title + date/count/last preview)
 const BUB_MIN = 56;
+const BUB_MIN_SUB = 160;
 const BUB_MAX = Math.round(W * 1.3);
+const BUB_MAX_SUB = 280;
 const BUB_PAD = 32; // padding 12 + border 2 on both sides, plus a little air
 const textWidths = new Map();
 let measurer = null;
-export function bubbleWidth(label) {
-  const text = String(label ?? "");
-  let w = textWidths.get(text);
+function textPx(text, px = 15) {
+  const s = String(text ?? "");
+  const key = `${px}:${s}`;
+  let w = textWidths.get(key);
   if (w === undefined) {
     try {
-      if (!measurer) {
-        measurer = document.createElement("canvas").getContext("2d");
-        measurer.font = `15px ${getComputedStyle(document.body).fontFamily || "sans-serif"}`;
-      }
-      w = measurer.measureText(text).width;
-    } catch (e) { w = text.length * 8.5; }
+      if (!measurer) measurer = document.createElement("canvas").getContext("2d");
+      measurer.font = `${px}px ${getComputedStyle(document.body).fontFamily || "sans-serif"}`;
+      w = measurer.measureText(s).width;
+    } catch (e) { w = s.length * (px * 0.56); }
     if (textWidths.size > 2000) textWidths.clear();
-    textWidths.set(text, w);
+    textWidths.set(key, w);
   }
-  return Math.round(Math.min(BUB_MAX, Math.max(BUB_MIN, w + BUB_PAD)));
+  return w;
+}
+export function bubbleWidth(label) {
+  return Math.round(Math.min(BUB_MAX, Math.max(BUB_MIN, textPx(label, 15) + BUB_PAD)));
 }
 
 // sections: [{id, name, items: [item]}] -> frames and the bubbles with their places in the world.
-export function layoutGroups(sections, idOf, labelOf = (x) => idOf(x), shelfW = SHELF_W) {
+export function layoutGroups(sections, idOf, labelOf = (x) => idOf(x), shelfW = SHELF_W, subOf = null) {
   const frames = [];
   const bubbles = [];
+  const bubH = subOf ? BUB_H_SUB : BUB_H;
+  const maxW = subOf ? BUB_MAX_SUB : BUB_MAX;
   let x = 0; let y = 0; let rowBottom = 0; let width = 0;
   for (const s of sections) {
-    const sized = s.items.map((item) => ({ item, w: bubbleWidth(labelOf(item)) }));
-    const area = sized.reduce((sum, b) => sum + b.w + GAP, 0) * (BUB_H + GAP);
-    const limit = Math.max(BUB_MAX, Math.min(640, shelfW - 2 * PAD, Math.ceil(Math.sqrt(area * 1.6))));
+    const sized = s.items.map((item) => {
+      const title = labelOf(item);
+      if (!subOf) return { item, sub: "", w: bubbleWidth(title) };
+      const sub = String(subOf(item) ?? "");
+      const w = Math.round(Math.min(BUB_MAX_SUB, Math.max(BUB_MIN_SUB,
+        Math.max(textPx(title, 15), Math.min(textPx(sub, 12), 240)) + BUB_PAD)));
+      return { item, sub, w };
+    });
+    const area = sized.reduce((sum, b) => sum + b.w + GAP, 0) * (bubH + GAP);
+    const limit = Math.max(maxW, Math.min(640, shelfW - 2 * PAD, Math.ceil(Math.sqrt(area * 1.6))));
     const rows = [];
     let row = null;
     for (const b of sized) {
@@ -96,11 +110,11 @@ export function layoutGroups(sections, idOf, labelOf = (x) => idOf(x), shelfW = 
     }
     const inner = Math.max(150, ...rows.map((r) => r.w));
     const w = inner + 2 * PAD;
-    const h = HEAD + (rows.length ? rows.length * BUB_H + (rows.length - 1) * GAP : 0) + PAD;
+    const h = HEAD + (rows.length ? rows.length * bubH + (rows.length - 1) * GAP : 0) + PAD;
     if (x > 0 && x + w > shelfW) { x = 0; y = rowBottom + 2 * GAP; rowBottom = y; }
     frames.push({ id: s.id, name: s.name, count: s.items.length, x, y, w, h });
     rows.forEach((r, ri) => r.list.forEach((b) => {
-      bubbles.push({ id: idOf(b.item), item: b.item, w: b.w, h: BUB_H, x: x + PAD + b.dx, y: y + HEAD + ri * (BUB_H + GAP) });
+      bubbles.push({ id: idOf(b.item), item: b.item, sub: b.sub, w: b.w, h: bubH, x: x + PAD + b.dx, y: y + HEAD + ri * (bubH + GAP) });
     }));
     x += w + 2 * GAP;
     rowBottom = Math.max(rowBottom, y + h);
@@ -113,11 +127,11 @@ export function layoutGroups(sections, idOf, labelOf = (x) => idOf(x), shelfW = 
 
 // The camera works like the character map's: pan and zoom move one layer without a re-render; which
 // bubbles are in the page is chosen again only after the camera has gone a good way, or settled.
-function GroupMap({ sections, idOf, labelOf, activeId, big = false, onPress, onGroupMenu, onDrop }) {
+function GroupMap({ sections, idOf, labelOf, subOf = null, activeId, big = false, onPress, onGroupMenu, onDrop }) {
   const [size, setSize] = useState({ w: 360, h: 360 });
   // groups stand side by side only as far as the screen allows, so a phone shows them near real size
   const shelfW = Math.max(360, Math.min(SHELF_W, Math.round(size.w / 0.9 / 20) * 20));
-  const layout = useMemo(() => layoutGroups(sections, idOf, labelOf, shelfW), [sections, shelfW]);
+  const layout = useMemo(() => layoutGroups(sections, idOf, labelOf, shelfW, subOf), [sections, shelfW, subOf]);
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
   const sectionOf = useRef(new Map());
@@ -334,9 +348,11 @@ function GroupMap({ sections, idOf, labelOf, activeId, big = false, onPress, onG
           aria-haspopup=${f.id ? "menu" : null}><span class="group-label-name">${f.name}</span>
           <span class="muted">${f.count}</span></button></div>`)}
       ${bubbles.map((b) => html`<div key=${"i" + b.id} data-iid=${b.id}
-        class=${"bubble group-item" + (activeId === b.id ? " selected" : "")}
-        style=${`transform: translate(${b.x}px, ${b.y}px); width:${b.w}px; height:${b.h}px`} title=${labelOf(b.item)}>
-        <span class="bubble-title">${labelOf(b.item)}</span></div>`)}
+        class=${"bubble group-item" + (b.sub ? " has-sub" : "") + (activeId === b.id ? " selected" : "")}
+        style=${`transform: translate(${b.x}px, ${b.y}px); width:${b.w}px; height:${b.h}px`}
+        title=${labelOf(b.item) + (b.sub ? "\n" + b.sub : "")}>
+        <span class="bubble-title">${labelOf(b.item)}</span>
+        ${b.sub && html`<span class="bubble-sub muted" data-slot="group-item-sub">${b.sub}</span>`}</div>`)}
     </div>
     ${layout.bubbles.length === 0 && html`<p class="tree-empty muted">Здесь пока пусто</p>`}
   </div>`;
@@ -463,7 +479,7 @@ function useListDrag(rootRef, enabled, stateRef, onDrop) {
 
 // --- the section body ---------------------------------------------------------------------------
 
-export function GroupedItems({ kind, items, idOf, labelOf, activeId = null, renderRow, onPress, onError }) {
+export function GroupedItems({ kind, items, idOf, labelOf, subOf = null, activeId = null, renderRow, onPress, onError }) {
   const g = useGroups(kind, onError);
   const [view, setView] = useState(() => (read(`tavern.groupView.${kind}`, "list") === "bubbles" ? "bubbles" : "list"));
   const [closed, setClosed] = useState(() => {
@@ -525,7 +541,7 @@ export function GroupedItems({ kind, items, idOf, labelOf, activeId = null, rend
 
   if (items.length === 0 && !grouped) return null;
   const toggleAll = () => keepClosed(closed.size ? new Set() : new Set(g.groups.map((x) => x.id).concat(NONE)));
-  const mapProps = { sections: shown, idOf, labelOf, activeId,
+  const mapProps = { sections: shown, idOf, labelOf, subOf, activeId,
     onPress: (item, el) => onPress(item, el, tools(item)),
     onGroupMenu: (id, el) => openMenu(el, groupMenu(id)),
     onDrop: dropInto };

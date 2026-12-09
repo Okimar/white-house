@@ -54,6 +54,24 @@ const WIDE = COARSE ? 1000 : WIDE_PX;
 const SAVE_AFTER = 600; // ms of quiet typing before a bubble's text is saved
 const PORT_TITLE = "Потяните линию к другому пузырю, чтобы связать их ссылкой";
 
+function readSavedCam(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const c = JSON.parse(raw);
+    if (c && Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.s) && c.s >= 0.03 && c.s <= 3) {
+      return { x: c.x, y: c.y, s: c.s };
+    }
+  } catch (e) { /* storage off */ }
+  return null;
+}
+
+function saveCam(key, c) {
+  try {
+    localStorage.setItem(key, JSON.stringify({ x: Math.round(c.x), y: Math.round(c.y), s: Number(c.s.toFixed(3)) }));
+  } catch (e) { /* storage off */ }
+}
+
 // Bubbles never overlap: any two that do are pushed apart along the shorter way out. A grid of
 // cells keeps this near-linear for thousands of bubbles. `fixed` ids (the card) do not move.
 function separate(pos, fixed) {
@@ -112,7 +130,10 @@ function layoutTree(blocks) {
   };
   const top = kids.get(null) || [];
   top.forEach((b) => place(b.id, 1));
-  const rootY = top.length ? (auto.get(top[0].id).y + auto.get(top[top.length - 1].id).y) / 2 : 0;
+  // Anchor the root near the top bubbles so big lorebooks open at the start instead of bubble #61.
+  const rootY = top.length
+    ? auto.get(top[0].id).y + Math.min(2 * ROW, (auto.get(top[top.length - 1].id).y - auto.get(top[0].id).y) / 2)
+    : 0;
   const pos = new Map([["root", { x: 0, y: rootY }]]);
   const settle = (id, shift) => {
     const block = byId.get(id);
@@ -584,6 +605,10 @@ export function CharacterTree({ character, settings, revision = 0, onError }) {
   const [chanceAll, setChanceAll] = useState(null);
   // Opened bubbles, innermost last: [{id, cam}] where cam is the camera of the space underneath.
   const [spaces, setSpaces] = useState([]);
+  const spacesRef = useRef(spaces);
+  spacesRef.current = spaces;
+  const camKey = `tavern.treeCam.${character.book ? "book" : "char"}.${character.id}`;
+  const camOwnerRef = useRef("");
   const [nestOnDrop, setNestOnDrop] = useState(() => {
     try { return localStorage.getItem("tavern.treeNest") !== "0"; } catch (e) { return true; }
   });
@@ -685,19 +710,35 @@ export function CharacterTree({ character, settings, revision = 0, onError }) {
     return out;
   }, [kids]);
 
-  // Centre the root on open and follow the map's size.
+  const defaultCamera = (box) => {
+    const ry = pos.get("root")?.y ?? 0;
+    const topIds = kids.get(null) || [];
+    const firstY = topIds.length ? (pos.get(topIds[0].id)?.y ?? ry) : ry;
+    const minY = Math.min(ry, firstY);
+    const centered = box.height / 2 - H / 2 - ry;
+    const y = minY + centered < 24 ? 24 - minY : centered;
+    return { x: 24, y, s: 1 };
+  };
+
+  // Open from the saved place (or root + first bubbles the first time) and follow the map's size.
   useEffect(() => {
-    if (view !== "map" || !viewport.current) return undefined;
+    if (view !== "map") { camOwnerRef.current = ""; return undefined; }
+    if (!loaded || !viewport.current) return undefined;
     const box = viewport.current.getBoundingClientRect();
     setSize({ w: box.width, h: box.height });
-    const start = { x: 24, y: box.height / 2 - H / 2 - (pos.get("root")?.y || 0), s: 1 };
-    cam.current = start;
-    drawn.current = start;
-    setCamera(start);
+    if (camOwnerRef.current !== character.id) {
+      camOwnerRef.current = character.id;
+      const start = readSavedCam(camKey) || defaultCamera(box);
+      cam.current = start;
+      drawn.current = start;
+      setCamera(start);
+      if (zoomLabelRef.current) zoomLabelRef.current.textContent = `${Math.round(start.s * 100)}%`;
+      if (CANVAS) paint();
+    }
     const observer = new ResizeObserver(([entry]) => setSize({ w: entry.contentRect.width, h: entry.contentRect.height }));
     observer.observe(viewport.current);
     return () => observer.disconnect();
-  }, [view, character.id, blocks.length === 0]);
+  }, [view, character.id, loaded]);
 
   // Camera changes go straight to the layer (one transform, no re-render). Which bubbles are in the
   // page (culling) is chosen again only when the camera has gone a good part of the margin away from
@@ -706,6 +747,7 @@ export function CharacterTree({ character, settings, revision = 0, onError }) {
   // No timers per pointer move (a setTimeout/clearTimeout pair on every event was the biggest cost of a pan on a slow
   // tablet): one frame loop runs while the map moves, checks how far the camera went and how long ago it last moved.
   const commitCamera = () => {
+    if (!spacesRef.current.length) saveCam(camKey, cam.current);
     if (CANVAS) { drawn.current = { ...cam.current }; paint(); return; }
     drawn.current = { ...cam.current };
     wideRef.current = false;
@@ -820,7 +862,7 @@ export function CharacterTree({ character, settings, revision = 0, onError }) {
   const zoomReset = () => {
     boxCache.current = null;
     startWide();
-    applyCamera({ x: 40, y: 200, s: 1 });
+    applyCamera(defaultCamera(boxOf()));
     commitCamera();
   };
 
@@ -1412,9 +1454,9 @@ export function CharacterTree({ character, settings, revision = 0, onError }) {
                 <button type="button" class="zoom-btn" title="Приблизить (+)" aria-label="Приблизить" onClick=${zoomIn}>
                   <${Icon} name="plus" size=${16} />
                 </button>
-                <button type="button" class="zoom-btn zoom-level" ref=${zoomLabelRef} title="Масштаб (нажмите для сброса на 100%)"
+                <button type="button" class="zoom-btn zoom-level" title="Масштаб (нажмите для сброса на 100%)"
                   aria-label="Текущий масштаб, нажать для сброса на 100%" onClick=${zoomReset}>
-                  ${Math.round((cam.current?.s || 1) * 100)}%
+                  <span ref=${zoomLabelRef}></span>
                 </button>
                 <button type="button" class="zoom-btn" title="Отдалить (-)" aria-label="Отдалить" onClick=${zoomOut}>
                   <${Icon} name="minus" size=${16} />

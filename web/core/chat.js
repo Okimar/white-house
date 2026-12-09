@@ -11,6 +11,11 @@ const EMPTY = { chat: null, messages: [], hasMore: false, running: false };
 
 const upsert = upsertById;
 
+function bumpParent(prev, next, msg) {
+  if (!msg || msg.hidden || !msg.parent_id || prev.some((m) => m.id === msg.id)) return next;
+  return next.map((m) => (m.id === msg.parent_id ? { ...m, branch_count: (m.branch_count || 0) + 1 } : m));
+}
+
 export function useChat(chatId, onError) {
   const [state, setState] = useState(EMPTY);
   // Replies being written: id -> { text, thinking }. Several at once when everyone answers together.
@@ -65,7 +70,7 @@ export function useChat(chatId, onError) {
           running: false,
           starting: false,
           messages: event.message
-            ? upsert(dropPending(s.messages), event.message)
+            ? bumpParent(s.messages, upsert(dropPending(s.messages), event.message), event.message)
             : dropPending(s.messages).filter((m) => m.id !== replyId),
         }));
       }
@@ -77,14 +82,14 @@ export function useChat(chatId, onError) {
     closeRef.current = followRun(runId, (event) => {
       if (event.type === "turn_start") {
         setState((s) => ({ ...s, running: true, starting: false,
-          messages: event.user_message ? settle(s.messages, event.user_message) : s.messages }));
+          messages: event.user_message ? bumpParent(s.messages, settle(s.messages, event.user_message), event.user_message) : s.messages }));
       } else if (event.type === "start") {
         replyId = event.message.id;
         setStreams((s) => ({ ...s, [replyId]: { text: "", thinking: "" } }));
         setState((s) => {
           let messages = s.messages;
-          if (event.user_message) messages = settle(messages, event.user_message);
-          return { ...s, running: true, starting: false, messages: upsert(messages, event.message) };
+          if (event.user_message) messages = bumpParent(messages, settle(messages, event.user_message), event.user_message);
+          return { ...s, running: true, starting: false, messages: bumpParent(messages, upsert(messages, event.message), event.message) };
         });
       } else if (event.type === "delta" || event.type === "reasoning") {
         const b = (buffers[event.id || replyId] ||= { text: "", thinking: "" });
@@ -96,7 +101,7 @@ export function useChat(chatId, onError) {
         }
       } else if (event.type === "reply_done") {
         drop(event.message.id);
-        setState((s) => ({ ...s, messages: upsert(s.messages, event.message) }));
+        setState((s) => ({ ...s, messages: bumpParent(s.messages, upsert(s.messages, event.message), event.message) }));
       } else if (event.type === "reply_error") {
         drop(event.id);
         onError(event.error.message);
@@ -185,7 +190,7 @@ export function useChat(chatId, onError) {
         if (chatRef.current !== sentIn) return undefined; // another chat is open now: its page reattaches to the run
         if (r.run_id) return follow(r.run_id);
         // no run (the person picks who answers): not busy after all
-        return setState((s) => ({ ...s, running: false, starting: false, messages: settle(s.messages, r.message) }));
+        return setState((s) => ({ ...s, running: false, starting: false, messages: bumpParent(s.messages, settle(s.messages, r.message), r.message) }));
       }));
       if (result === false && chatRef.current === sentIn) {
         setState((s) => ({ ...s, running: false, starting: false, messages: dropPending(s.messages, temp.id) }));

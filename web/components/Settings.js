@@ -312,7 +312,7 @@ export function Settings({ settings, themes, deletedThemes, characters, initialT
         ${tab === "regex" && html`<${RegexTab} onError=${onError} settings=${settings} onSave=${saveSetting} />`}
         ${tab === "skills" && html`<${Skills} onError=${onError} />`}
         ${tab === "spending" && html`<${SpendingSettings} onError=${onError} />`}
-        ${tab === "plugins" && html`<${Plugins} onError=${onError} />`}
+        ${tab === "plugins" && html`<${Plugins} settings=${settings} onSettingsChanged=${onChanged} onError=${onError} />`}
         ${tab === "changes" && html`<${Changes} onError=${onError} onOpenConversation=${onOpenAssistant} onChanged=${onChanged} />`}
         ${tab === "backups" && html`<${BackupsTab} onError=${onError} />`}
         </div>

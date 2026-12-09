@@ -26,7 +26,8 @@ _MESSAGE_SELECT = """
 SELECT m.id, m.chat_id, m.parent_id, m.depth, m.role, m.name, m.character_id, m.hidden, m.exclude_from_prompt,
        m.owner, m.active_swipe, m.extra, m.created_at,
        COALESCE(s.content, '') AS content, COALESCE(s.meta, '{}') AS swipe_meta,
-       (SELECT COUNT(*) FROM swipes WHERE message_id = m.id) AS swipe_count
+       (SELECT COUNT(*) FROM swipes WHERE message_id = m.id) AS swipe_count,
+       (SELECT COUNT(*) FROM messages c WHERE c.parent_id = m.id AND c.hidden = 0) AS branch_count
 FROM messages m
 LEFT JOIN swipes s ON s.message_id = m.id AND s.idx = m.active_swipe
 """
@@ -48,6 +49,7 @@ def _message(row: Any) -> dict[str, Any]:
         "swipe_meta": json.loads(row["swipe_meta"]),
         "active_swipe": row["active_swipe"],
         "swipe_count": row["swipe_count"],
+        "branch_count": row["branch_count"],
         "extra": json.loads(row["extra"]),
         "created_at": row["created_at"],
     }

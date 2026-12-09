@@ -168,6 +168,7 @@ SETTING_TYPES = {
     "chat_density": str,  # "compact" (as SillyTavern, default) or "roomy": font, line height and gaps in the chat
     "chat_font_size": int,  # the text size of messages in px (12..28); none = as the density gives (16 compact)
     "reading_hide_seconds": int,  # reading mode: the empty message strip hides by itself after this many s (0 = never)
+    "hidden_plugin_hints": list,  # disabled plugin ids whose grey discovery items are hidden in the chat
 }
 TEXT_COLOR = re.compile(r"^(#[0-9a-fA-F]{6})?$")
 STRING_MAPS = frozenset({"character_themes", "trusted_theme_scripts"})
@@ -217,6 +218,10 @@ async def put_settings(request: Request) -> JSONResponse:
             raise BadRequest(f"Setting {key!r} is a list of names")
         if key == "message_pinned" and not all(isinstance(v, str) and v in MESSAGE_BUTTONS for v in value):
             raise BadRequest(f"Setting {key!r} takes these buttons: {', '.join(sorted(MESSAGE_BUTTONS))}")
+        if key == "hidden_plugin_hints" and not (len(value) <= 50 and all(
+            isinstance(v, str) and 1 <= len(v) <= 60 for v in value
+        )):
+            raise BadRequest(f"Setting {key!r} must be a list of short plugin ids")
         if key == "text_colors" and not (len(value) <= 30 and all(
             isinstance(r, dict) and set(r) <= {"open", "close", "color", "on"}
             and isinstance(r.get("open"), str) and 1 <= len(r["open"]) <= 10

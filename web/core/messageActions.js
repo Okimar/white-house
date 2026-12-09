@@ -4,7 +4,7 @@ export const MESSAGE_ACTIONS = [
   { id: "edit", label: "Изменить", icon: "pencil" },
   { id: "copy", label: "Копировать", icon: "copy" },
   { id: "regenerate", label: "Другой вариант", icon: "refresh-cw" },
-  { id: "branches", label: "Ветки", icon: "git-branch" },
+  { id: "branches", label: "Начать ветку отсюда", icon: "git-branch" },
   { id: "prompt", label: "Что видела модель", icon: "eye" },
   { id: "exclude", label: "Скрыть от модели", icon: "eye-off" },
   { id: "notes", label: "Заметки", icon: "notebook-pen" },

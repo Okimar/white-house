@@ -96,7 +96,9 @@ export function Sidebar({ characters, chats, chatId, onOpenChat, onNewChat, onPi
           </div>
         <//>`}
         <${GroupedItems} kind="chat" items=${chats} idOf=${(c) => c.id}
-          labelOf=${(c) => (c?.title || "").trim() || "Без названия"} activeId=${chatId}
+          labelOf=${(c) => (c?.title || "").trim() || "Без названия"}
+          subOf=${(c) => chatFacts(c) + (lastText(c) ? " · " + lastText(c) : "")}
+          activeId=${chatId}
           onError=${onError}
           onPress=${(c, el, tools) => openMenu(el, [
             { icon: "message-square", label: "Открыть", onClick: () => onOpenChat(c.id) }, ...chatActions(c, tools)])}

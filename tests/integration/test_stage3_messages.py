@@ -111,3 +111,17 @@ async def test_branch_selection_rejects_leaf_from_another_chat(client, ctx, fake
     foreign = ctx.chats.add_message(other["id"], role="user", content="foreign")
     response = await client.post(f"/api/chats/{chat_id}/branch", json={"leaf_id": foreign["id"]})
     assert response.status_code == 400 and response.json()["error"]["code"] == "wrong_chat"
+
+
+async def test_branch_count_reports_forks_on_messages(client, ctx, fake_llm):
+    chat_id = await setup_chat(client, ctx, fake_llm)
+    root = ctx.chats.active_path(chat_id)[0]
+    first = ctx.chats.add_message(chat_id, role="user", content="one", parent_id=root["id"])
+    left = ctx.chats.add_message(chat_id, role="assistant", content="left", parent_id=first["id"])
+    ctx.chats.add_message(chat_id, role="assistant", content="right", parent_id=first["id"], set_leaf=False)
+    ctx.chats.add_message(chat_id, role="system", content="hidden", parent_id=first["id"], hidden=True, set_leaf=False)
+    msgs = (await client.get(f"/api/chats/{chat_id}/messages")).json()["messages"]
+    counts = {m["id"]: m["branch_count"] for m in msgs}
+    assert counts[root["id"]] == 1
+    assert counts[first["id"]] == 2
+    assert counts[left["id"]] == 0

@@ -14,6 +14,7 @@ import { backdrop, useEscape } from "../core/keys.js";
 import { Icon, IconButton } from "./Icon.js";
 import { ask } from "./Dialogs.js";
 import { Pending, EmptyNote, useLoad } from "./State.js";
+import { hasPluginHint } from "../core/pluginHints.js";
 
 const USES = {
   commands: "добавляет команды в чат (/…)",
@@ -268,7 +269,7 @@ function Spent({ plugin, settings }) {
     `(запросов ${plugin.spent.month.requests})`}</p>`;
 }
 
-function PluginCard({ plugin, spending, onChanged, onError }) {
+function PluginCard({ plugin, spending, settings, onSettingsChanged, onChanged, onError }) {
   const [open, setOpenRaw] = useState(() => getChoice("plugin") === plugin.id); // the last card opened stays open
   const setOpen = (on) => { setOpenRaw(on); if (on) setChoice("plugin", plugin.id); else if (getChoice("plugin") === plugin.id) setChoice("plugin", null); };
   const [approving, setApproving] = useState(false);
@@ -277,6 +278,23 @@ function PluginCard({ plugin, spending, onChanged, onError }) {
   const run = async (fn) => {
     setBusy(true);
     try { await fn(); } catch (e) { onError(e.message); } finally { setBusy(false); onChanged(); }
+  };
+  const hiddenHints = Array.isArray(settings?.hidden_plugin_hints) ? settings.hidden_plugin_hints : [];
+  const hintHidden = hiddenHints.includes(plugin.id);
+  const [localHidden, setLocalHidden] = useState(hintHidden);
+  useEffect(() => setLocalHidden(hintHidden), [hintHidden]);
+  const toggleHintHidden = (hide) => {
+    setLocalHidden(hide);
+    const next = hide ? [...new Set([...hiddenHints, plugin.id])] : hiddenHints.filter((id) => id !== plugin.id);
+    run(async () => {
+      try {
+        await api.put("/settings", { hidden_plugin_hints: next });
+        if (onSettingsChanged) await onSettingsChanged();
+      } catch (e) {
+        setLocalHidden(hintHidden);
+        throw e;
+      }
+    });
   };
   const toggle = (on) => {
     if (!on) return run(() => api.post(`/plugins/${plugin.id}/disable`));
@@ -316,6 +334,10 @@ function PluginCard({ plugin, spending, onChanged, onError }) {
         aria-label=${open ? "Свернуть подробности «" + plugin.name + "»" : "Подробнее о «" + plugin.name + "»"}
         onClick=${() => setOpen(!open)}>${open ? "Свернуть" : "Подробнее"}</button>
     </div>
+    ${!plugin.enabled && hasPluginHint(plugin.id) && html`<label class="plugin-hint-hide">
+      <input type="checkbox" checked=${localHidden} disabled=${busy}
+        onChange=${(e) => toggleHintHidden(e.target.checked)} />
+      Скрыть серый пункт в чате</label>`}
     ${plugin.error && html`<p class="error" data-slot="plugin-error">${plugin.error}</p>`}
     ${plugin.server_off && plugin.enabled && html`<p class="muted">White House запущен без дополнений: серверная часть не работает.</p>`}
     ${open && html`<div class="plugin-more" id=${"plugin-more-" + plugin.id} role="region" aria-label=${"Подробности дополнения «" + plugin.name + "»"}>
@@ -345,7 +367,7 @@ function PluginCard({ plugin, spending, onChanged, onError }) {
   </li>`;
 }
 
-export function Plugins({ onError }) {
+export function Plugins({ settings, onSettingsChanged, onError }) {
   const list = useLoad(() => api.get("/plugins"), []);
   const data = list.data;
   const [spending, setSpending] = useState(null);
@@ -426,6 +448,7 @@ export function Plugins({ onError }) {
         </${EmptyNote}>`}
         <ul class="list plugin-list">
           ${shownPlugins.map((p) => html`<${PluginCard} key=${p.id} plugin=${p} spending=${spending}
+            settings=${settings} onSettingsChanged=${onSettingsChanged}
             onChanged=${load} onError=${onError} />`)}
         </ul>`;
     })()}
