@@ -131,6 +131,9 @@ def models_allowed(api: Any) -> bool:
         return False
 
 
+_LEARNED_CAP: dict[tuple[str, str], int] = {}
+
+
 class Clients:
     """The run's model clients, one per (connection, model), with per-chat override & adaptive input budget."""
 
@@ -143,17 +146,30 @@ class Clients:
         return resolve_model_target(self.api, self.chat_id)
 
     def input_budget(self, role: str) -> int:
-        """Safe input token limit for this role's model/proxy."""
+        """Safe input token limit for this role's model/proxy, including runtime learned caps."""
         configured = int(self.api.settings.get("max_input_tokens") or prompts.MAX_INPUT_TOKENS)
-        conn_id, model = self.which(role)
+        key = self.which(role)
+        conn_id, model = key
         info = self.api.connection_info(conn_id, model, self.chat_id)
         window = int(info.get("max_context_tokens") or 0)
         if window <= 0:
-            return max(prompts.MIN_INPUT_TOKENS, configured)
-        reply = min(int(info.get("max_tokens") or 0), window // 2)
-        ratio = max(0.5, float(info.get("token_ratio") or 1.0))
-        safe = int(((window - reply) / ratio) * 0.7)
-        return max(prompts.MIN_INPUT_TOKENS, min(configured, safe))
+            budget = max(prompts.EMERGENCY_MIN_TOKENS, configured)
+        else:
+            reply = min(int(info.get("max_tokens") or 0), window // 2)
+            ratio = max(0.5, float(info.get("token_ratio") or 1.0))
+            safe = int(((window - reply) / ratio) * 0.7)
+            budget = max(prompts.EMERGENCY_MIN_TOKENS, min(configured, safe))
+        learned = _LEARNED_CAP.get(key)
+        if learned is not None:
+            budget = max(prompts.EMERGENCY_MIN_TOKENS, min(budget, learned))
+        return budget
+
+    def note_budget(self, role: str, safe_budget: int) -> None:
+        """Remember a smaller working token cap after a 400 overflow so subsequent chapters skip retries."""
+        key = self.which(role)
+        safe = max(prompts.EMERGENCY_MIN_TOKENS, int(safe_budget))
+        prev = _LEARNED_CAP.get(key)
+        _LEARNED_CAP[key] = min(prev, safe) if prev is not None else safe
 
     def get(self, role: str) -> Any:
         key = self.which(role)
@@ -263,21 +279,32 @@ async def summary_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: 
     budget = clients.input_budget("summary")
     try:
         client = clients.get("summary")
+        on_shrink = lambda b: clients.note_budget("summary", b)
         try:
-            result = await job.step(lambda: summaries.summarize(client, path, chosen, previous, target, budget=budget))
-        except TypeError:  # tests monkeypatching `summaries.summarize` with v1 5-arg signature
-            result = await job.step(lambda: summaries.summarize(client, path, chosen, previous, target))
+            result = await job.step(lambda: summaries.summarize(
+                client, path, chosen, previous, target, budget=budget, on_shrink=on_shrink))
+        except TypeError:  # tests monkeypatching `summaries.summarize` with older signature
+            try:
+                result = await job.step(lambda: summaries.summarize(client, path, chosen, previous, target, budget=budget))
+            except TypeError:
+                result = await job.step(lambda: summaries.summarize(client, path, chosen, previous, target))
     except PluginRefused as exc:
+        api.notify("chapters", chat_id=chat_id)
         return "blocked", wait, exc.message
     except ProviderError as exc:
         if exc.upstream_status == 429:
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", wait, ""
-        return _failed(ctx, storage, forced, row, exc, wait)
+        res = _failed(ctx, storage, forced, row, exc, wait)
+        api.notify("chapters", chat_id=chat_id)
+        return res
     except AppError as exc:
         if exc.code == "no_connection":
+            api.notify("chapters", chat_id=chat_id)
             return "blocked", wait, "нет подключения к модели для пересказов"
-        return _failed(ctx, storage, forced, row, exc, wait)
+        res = _failed(ctx, storage, forced, row, exc, wait)
+        api.notify("chapters", chat_id=chat_id)
+        return res
     store.put_summary(ctx.db, chat_id, row["id"], result["summary"], digest, by="auto")
     title = row["title"] or result["title"][:120]
     gist = result.get("gist") or row.get("gist") or ""
@@ -372,6 +399,16 @@ async def run(api: Any, chat_id: str, job: Any, cache: store.VectorCache | None 
         specs = await asyncio.to_thread(pieces.specs, path)
         store.sync(ctx.db, chat_id, specs, {m["id"] for m in path})
         chapters.refresh(ctx.db, chat_id, path)
+        if api.storage(chat_id).get("force"):
+            outcome, wait, step_note = await summary_step(api, chat_id, path, job, clients)
+            if wait is not None:
+                retry = wait if retry is None else min(retry, wait)
+            if outcome in ("done", "rate"):
+                continue
+            if outcome == "blocked":
+                note = step_note or note
+                job.progress(0, 0, note)
+                return retry
         model = api.vectors_model()
         total, todo = 0, []
         if model and not embed_failed:

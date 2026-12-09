@@ -291,21 +291,26 @@ def people_of(ctx: Any, chat_id: str, p: chapters.Placed | None, path: list[dict
     return [{"code": f"C{i}", "target": t, "name": n} for i, (t, n) in enumerate(targets, 1)]
 
 
-def plan(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed,
-         *, max_tokens: int = prompts.MAX_INPUT_TOKENS) -> dict[str, Any]:
+def _build_request(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed | None,
+                   messages: list[dict[str, Any]], people: list[dict[str, str]], *,
+                   max_tokens: int = prompts.MAX_INPUT_TOKENS, open_only_active: bool = False) -> dict[str, Any]:
     ctx = api.ctx
     index = chapters.index_of(path)
-    messages = chapters.eligible_in(path, p.lo, p.hi)
-    people = people_of(ctx, chat_id, p, path, messages)
     by_target = {x["target"]: x["name"] for x in people}
     known = names(ctx, chat_id)
     open_rows = []
     for row, state in on_branch(ctx.db, chat_id, {m["id"] for m in path}, quests=quests_on(api.settings)):
         status = status_of(state)
-        if index[row["anchor_id"]] > p.hi or status == "dropped" or (status != "active" and not is_secret(row["kind"])):
+        if p is not None and index[row["anchor_id"]] > p.hi:
+            continue
+        if open_only_active:
+            if row["lock_status"] or status != "active":
+                continue
+        elif status == "dropped" or (status != "active" and not is_secret(row["kind"])):
             continue
         open_rows.append((row, status))
-    open_rows.sort(key=lambda x: (-x[0]["importance"], -index[x[0]["anchor_id"]]))
+    if not open_only_active:
+        open_rows.sort(key=lambda x: (-x[0]["importance"], -index[x[0]["anchor_id"]]))
     open_threads = [{"code": f"T{i}", "id": row["id"], "kind": row["kind"], "status": status, "quote": row["quote"],
                      "who": by_target.get(row["who"]) or name_of(ctx, known, row["who"]),
                      "to": by_target.get(row["to_whom"]) or name_of(ctx, known, row["to_whom"])}
@@ -315,17 +320,27 @@ def plan(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed,
             "people": people, "open": open_threads, "quests": quests_on(api.settings)}
 
 
-async def ask(llm: Any, request: dict[str, Any], *, budget: int = prompts.MAX_INPUT_TOKENS) -> dict[str, Any]:
-    current = max(prompts.MIN_INPUT_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
-    for attempt in range(4):
+def plan(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed,
+         *, max_tokens: int = prompts.MAX_INPUT_TOKENS) -> dict[str, Any]:
+    messages = chapters.eligible_in(path, p.lo, p.hi)
+    people = people_of(api.ctx, chat_id, p, path, messages)
+    return _build_request(api, chat_id, path, p, messages, people, max_tokens=max_tokens)
+
+
+async def ask(llm: Any, request: dict[str, Any], *, budget: int = prompts.MAX_INPUT_TOKENS,
+              on_shrink: Any = None) -> dict[str, Any]:
+    current = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
+    for attempt in range(6):
         messages = prompts.thread_messages(request["lines"], request["people"], request["open"],
                                            quests=request["quests"], max_tokens=current)
         try:
             return await llm.generate_json(messages, schema=prompts.THREAD_SCHEMA)
         except ProviderError as exc:
-            if not is_context_overflow(exc) or attempt == 3 or current <= prompts.MIN_INPUT_TOKENS:
+            if not is_context_overflow(exc) or attempt == 5 or current <= prompts.EMERGENCY_MIN_TOKENS:
                 raise
-            current = max(prompts.MIN_INPUT_TOKENS, current // 2)
+            current = max(prompts.EMERGENCY_MIN_TOKENS, current // 2)
+            if on_shrink is not None:
+                on_shrink(current)
     raise AssertionError("unreachable")
 
 
@@ -416,6 +431,57 @@ def apply(db: Any, chat_id: str, p: chapters.Placed | None, request: dict[str, A
     return {"new": made, "changed": changed}
 
 
+async def _call_ask(client: Any, req: dict[str, Any], job: Any, budget: int, on_shrink: Any) -> dict[str, Any]:
+    async def run_one() -> dict[str, Any]:
+        try:
+            return await ask(client, req, budget=budget, on_shrink=on_shrink)
+        except TypeError:  # tests monkeypatching `threads.ask` with older signature
+            try:
+                return await ask(client, req, budget=budget)
+            except TypeError:
+                return await ask(client, req)
+
+    return await (job.step(run_one) if job is not None else run_one())
+
+
+async def _run_chunks(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed | None,
+                      messages: list[dict[str, Any]], people: list[dict[str, str]], client: Any, job: Any,
+                      budget: int, on_shrink: Any = None, *, open_only_active: bool = False) -> dict[str, int]:
+    """Process `messages` sequentially in budget-safe chunks, recursively halving any chunk that hits 400 overflow."""
+    db = api.ctx.db
+    path_ids = {m["id"] for m in path}
+    active_budget = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
+
+    def _note(new_b: int) -> None:
+        nonlocal active_budget
+        active_budget = min(active_budget, new_b)
+        if on_shrink is not None:
+            on_shrink(new_b)
+
+    chunk_budget = max(400, int(active_budget * 0.40))
+    queue = summaries._split_chunks(messages, chunk_budget)
+    totals = {"new": 0, "changed": 0}
+    while queue:
+        chunk = queue.pop(0)
+        req = _build_request(api, chat_id, path, p, chunk, people,
+                             max_tokens=active_budget, open_only_active=open_only_active)
+        try:
+            value = await _call_ask(client, req, job, active_budget, _note)
+        except ProviderError as exc:
+            if is_context_overflow(exc) and len(chunk) > 1:
+                mid = len(chunk) // 2
+                active_budget = max(prompts.EMERGENCY_MIN_TOKENS, active_budget // 2)
+                _note(active_budget)
+                queue = [chunk[:mid], chunk[mid:], *queue]
+                continue
+            raise
+        existing = on_branch(db, chat_id, path_ids, deleted=True)
+        res = apply(db, chat_id, p, req, value, existing=existing)
+        totals["new"] += res["new"]
+        totals["changed"] += res["changed"]
+    return totals
+
+
 async def check_open(api: Any, chat_id: str, path: list[dict[str, Any]], clients: Any) -> dict[str, Any]:
     """Explicit user-triggered status review of open records against the latest messages (including open tail)."""
     db = api.ctx.db
@@ -428,21 +494,11 @@ async def check_open(api: Any, chat_id: str, path: list[dict[str, Any]], clients
     if not messages:
         return {"new": 0, "changed": 0}
     people = people_of(api.ctx, chat_id, None, path, messages)
-    by_target = {x["target"]: x["name"] for x in people}
-    known = names(api.ctx, chat_id)
-    open_threads = [{"code": f"T{i}", "id": row["id"], "kind": row["kind"], "status": status_of(state),
-                     "quote": row["quote"],
-                     "who": by_target.get(row["who"]) or name_of(api.ctx, known, row["who"]),
-                     "to": by_target.get(row["to_whom"]) or name_of(api.ctx, known, row["to_whom"])}
-                    for i, (row, state) in enumerate(open_items[:MAX_OPEN], 1)]
     budget = clients.input_budget("threads")
-    request = {"messages": messages,
-               "lines": prompts.thread_lines(messages, cast.user_name(api.ctx, chat_id), max_tokens=budget),
-               "people": people, "open": open_threads, "quests": quests_on(api.settings)}
     client = clients.get("threads")
-    value = await ask(client, request, budget=budget)
-    fresh_existing = on_branch(db, chat_id, {m["id"] for m in path}, deleted=True)
-    res = apply(db, chat_id, None, request, value, existing=fresh_existing)
+    on_shrink = (lambda b: clients.note_budget("threads", b)) if hasattr(clients, "note_budget") else None
+    res = await _run_chunks(api, chat_id, path, None, messages, people, client, None, budget,
+                            on_shrink=on_shrink, open_only_active=True)
     api.notify("threads", chat_id=chat_id)
     return res
 
@@ -454,7 +510,7 @@ def refresh(api: Any, chat_id: str, payload: dict[str, Any]) -> int:
 
 async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, clients: Any,
                ) -> tuple[str, float | None, str]:
-    """Step 7 of the job: read the next closed chapter for new threads & status updates."""
+    """Step 7 of the job: read the next closed chapter for new threads & status updates (chunked & overflow-safe)."""
     settings = api.settings
     if not threads_on(settings):
         return "idle", None, ""
@@ -464,35 +520,38 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
     chosen, wait = layers.next_chapter(rows, {}, runs, summaries_on=False, now=datetime.now(timezone.utc))
     if chosen is None:
         return "idle", wait, ""
-    budget = clients.input_budget("threads")
-    request = plan(api, chat_id, path, chosen, max_tokens=budget)
-    if not request["messages"]:
+    messages = chapters.eligible_in(path, chosen.lo, chosen.hi)
+    if not messages:
         store.put_run(db, store.THREAD_RUNS, chat_id, chosen.row["id"], "done")
         return "done", None, ""
+    budget = clients.input_budget("threads")
+    people = people_of(api.ctx, chat_id, chosen, path, messages)
     live = [p for p in rows if p.row["state"] != "deleted"]
     job.progress(sum(1 for p in live if (runs.get(p.row["id"]) or {}).get("state") == "done"), len(live),
                  "слово и нити")
+    on_shrink = (lambda b: clients.note_budget("threads", b)) if hasattr(clients, "note_budget") else None
     try:
         client = clients.get("threads")
-        try:
-            value = await job.step(lambda: ask(client, request, budget=budget))
-        except TypeError:  # tests monkeypatching `threads.ask` with v1 2-arg signature
-            value = await job.step(lambda: ask(client, request))
+        await _run_chunks(api, chat_id, path, chosen, messages, people, client, job, budget, on_shrink=on_shrink)
     except PluginRefused as exc:
         return "blocked", None, exc.message
     except ProviderError as exc:
         if exc.upstream_status == 429:
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", None, ""
-        return _failed(db, chat_id, chosen, exc, runs)
+        res = _failed(db, chat_id, chosen, exc, runs)
+        api.notify("threads", chat_id=chat_id)
+        return res
     except AppError as exc:
         if exc.code == "no_connection":
             return "blocked", None, "нет подключения к модели для «Слова и нитей»"
-        return _failed(db, chat_id, chosen, exc, runs)
+        res = _failed(db, chat_id, chosen, exc, runs)
+        api.notify("threads", chat_id=chat_id)
+        return res
     except StructuredOutputError as exc:
-        return _failed(db, chat_id, chosen, exc, runs)
-    existing = on_branch(db, chat_id, {m["id"] for m in path}, deleted=True)
-    apply(db, chat_id, chosen, request, value, existing=existing)
+        res = _failed(db, chat_id, chosen, exc, runs)
+        api.notify("threads", chat_id=chat_id)
+        return res
     store.put_run(db, store.THREAD_RUNS, chat_id, chosen.row["id"], "done")
     api.notify("threads", chat_id=chat_id)
     return "done", None, ""

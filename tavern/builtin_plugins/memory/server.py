@@ -128,6 +128,18 @@ def setup(api: Any) -> None:
     def _models_allowed() -> bool:
         return work.models_allowed(api)
 
+    def _model_warning(chat_id: str) -> str:
+        if not _models_allowed():
+            return ("Дополнению «Память++» не разрешено обращаться к моделям. "
+                    "Включите «Модели» в Настройки → Дополнения → Память++.")
+        conn_id, _ = work.resolve_model_target(api, chat_id)
+        try:
+            api._connection(conn_id, chat_id)
+        except AppError:
+            return ("Нет подключения к модели для памяти. "
+                    "Выберите модель в окне «Память» или в Настройки → Подключения.")
+        return ""
+
     def _chat_model_info(chat_id: str) -> dict[str, Any]:
         cs = store.chat_settings(db, chat_id)
         resolved_conn, resolved_model = work.resolve_model_target(api, chat_id)
@@ -174,6 +186,14 @@ def setup(api: Any) -> None:
         chapters.refresh(db, chat_id, path)
         rows = chapters.placed(store.chapter_rows(db, chat_id), path)
         sums = store.current_summaries(db, chat_id)
+        forced = set(api.storage(chat_id).get("force", []))
+        ver_counts = {
+            r["target"]: int(r["n"])
+            for r in db.fetchall(
+                "SELECT target, COUNT(*) AS n FROM p_memory_texts WHERE chat_id = ? AND kind = 'summary' GROUP BY target",
+                (chat_id,),
+            )
+        }
         out, number = [], 0
         for p in rows:
             span = chapters.eligible_in(path, p.lo, p.hi)
@@ -200,6 +220,8 @@ def setup(api: Any) -> None:
                 "locked": bool((sums.get(p.row["id"]) or {}).get("locked")),
                 "error": p.row.get("error") or "",
                 "tries": p.row.get("tries") or 0,
+                "queued": p.row["id"] in forced,
+                "versions_count": ver_counts.get(p.row["id"], 0),
             })
         open_part = [m for m in path[chapters.open_start(rows):] if pieces.eligible(m)]
         return {
@@ -216,9 +238,14 @@ def setup(api: Any) -> None:
         }
 
     def plot_view(chat_id: str, path: list[dict[str, Any]]) -> dict[str, Any] | None:
-        plot = store.plot_for_path(db, chat_id, {m["id"] for m in path})
-        return None if plot is None else {"id": plot["id"], "text": plot["text"], "locked": plot["locked"],
-                                          "by": plot["by"]}
+        path_ids = {m["id"] for m in path}
+        plot = store.plot_for_path(db, chat_id, path_ids)
+        if plot is None:
+            return None
+        return {
+            "id": plot["id"], "text": plot["text"], "locked": plot["locked"], "by": plot["by"],
+            "versions_count": len(store.plot_versions(db, chat_id, path_ids)),
+        }
 
     def members_of(chat_id: str) -> list[dict[str, Any]]:
         flags = store.member_flags(db, chat_id)
@@ -296,8 +323,18 @@ def setup(api: Any) -> None:
         chat_id = on_chat(payload)
         actions.ask_resummarize(db, chat_id, api.ctx.chats.active_path(chat_id), _text(payload, "chapter_id"),
                                 api.storage(chat_id))
-        wake(chat_id, delay=0.2)
-        return view(payload)
+        wake(chat_id, delay=0.1)
+        api.notify("chapters", chat_id=chat_id)
+        return {"queued": 1, "warning": _model_warning(chat_id), **view(payload)}
+
+    def resummarize_all(payload: dict[str, Any]) -> dict[str, Any]:
+        chat_id = on_chat(payload)
+        path = api.ctx.chats.active_path(chat_id)
+        chapters.refresh(db, chat_id, path)
+        count = actions.ask_resummarize_all(db, chat_id, path, api.storage(chat_id))
+        wake(chat_id, delay=0.1)
+        api.notify("chapters", chat_id=chat_id)
+        return {"queued": count, "warning": _model_warning(chat_id), **view(payload)}
 
     def plot_rebuild(payload: dict[str, Any]) -> dict[str, Any]:
         chat_id = on_chat(payload)
@@ -315,6 +352,7 @@ def setup(api: Any) -> None:
         return {"members": members_of(chat_id)}
 
     reg("resummarize", resummarize)
+    reg("resummarize_all", resummarize_all)
     reg("plot_rebuild", plot_rebuild)
     reg("member_set", member_set)
     reg("summary_versions", lambda p: {"versions": actions.summary_versions(
@@ -494,8 +532,10 @@ def setup(api: Any) -> None:
         if not api.ctx.chats.active_path(chat_id):
             raise AppError("В чате ещё нет сообщений", code="memory_empty", status=409)
         found = bulk.start(api, chat_id)
-        wake(chat_id, delay=0.2)
-        return {"estimate": found, **bulk.state(api, chat_id)}
+        wake(chat_id, delay=0.1)
+        api.notify("chapters", chat_id=chat_id)
+        return {"estimate": found, "warning": _model_warning(chat_id) if found["requests"] else "",
+                **bulk.state(api, chat_id)}
 
     def bulk_stop(payload: dict[str, Any]) -> dict[str, Any]:
         chat_id = _chat_id(payload)

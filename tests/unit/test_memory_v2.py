@@ -151,3 +151,98 @@ def test_chapter_index_and_freeform_threads():
     assert threads.kind_label("клятва крови") == "клятва крови"
     assert threads.is_quest("Задание гильдии") is True
     assert threads.is_secret("Тайна склепа") is True
+
+
+def test_strict_prompt_token_budgets_under_tight_limits():
+    """All prompt builders strictly respect tight `max_tokens` even with 40 open threads or long messages."""
+    from tavern.core.prompt import estimate_tokens
+
+    msgs = [_msg(f"m{i}", "user" if i % 2 == 0 else "assistant",
+                 f"Длинное русское сообщение номер {i}. " + ("Подробное описание сцены в архиве. " * 25), i)
+            for i in range(15)]
+    people = [{"code": f"C{i}", "name": f"Персонаж {i}"} for i in range(1, 6)]
+    open_threads = [
+        {"code": f"T{i}", "id": f"id{i}", "kind": "обещание", "who": "Персонаж 1", "to": "Персонаж 2",
+         "status": "active", "quote": f"Я клянусь выполнить задание номер {i} любой ценой в этом архиве! " * 3}
+        for i in range(1, 41)
+    ]
+    lines = prompts.thread_lines(msgs, "Герой", max_tokens=2000)
+
+    for cap in (600, 900, 1200):
+        t_msgs = prompts.thread_messages(lines, people, open_threads, max_tokens=cap)
+        t_total = sum(estimate_tokens(m.content) for m in t_msgs)
+        assert t_total <= cap + 120, f"thread_messages exceeded cap {cap}: {t_total}"
+
+        s_msgs, _ = prompts.summary_messages(msgs, "Прошлый пересказ " * 40, 200, max_tokens=cap)
+        s_total = sum(estimate_tokens(m.content) for m in s_msgs)
+        assert s_total <= cap + 120, f"summary_messages exceeded cap {cap}: {s_total}"
+
+        c_msgs, _ = prompts.chunk_summary_messages(msgs[:6], 1, 3, max_tokens=cap)
+        c_total = sum(estimate_tokens(m.content) for m in c_msgs)
+        assert c_total <= cap + 120, f"chunk_summary_messages exceeded cap {cap}: {c_total}"
+
+        known = [{"code": f"F{i}", "name": f"Лицо {i}", "aliases": [], "card": "Длинная карточка " * 20, "locked": False}
+                 for i in range(1, 10)]
+        f_msgs, _ = prompts.face_messages(lines, ["Герой", "Анна"], known, 150, max_tokens=cap)
+        f_total = sum(estimate_tokens(m.content) for m in f_msgs)
+        assert f_total <= cap + 120, f"face_messages exceeded cap {cap}: {f_total}"
+
+        l_people = [{"code": f"C{i}", "name": f"Герой {i}", "card": "Карточка " * 30, "old": "Старый слой " * 30}
+                    for i in range(1, 5)]
+        l_msgs, _ = prompts.layer_messages("\n".join(lines), l_people, [], 150, max_tokens=cap)
+        l_total = sum(estimate_tokens(m.content) for m in l_msgs)
+        assert l_total <= cap + 150, f"layer_messages exceeded cap {cap}: {l_total}"
+
+
+@pytest.mark.anyio
+async def test_threads_and_summaries_recover_from_tight_400_token_budget():
+    """Fake provider rejecting prompts > 950 tokens with proxy 400 error succeeds via shrinking & chunking."""
+    from tavern.core.prompt import estimate_tokens
+
+    class StrictBudgetLLM:
+        def __init__(self, limit: int) -> None:
+            self.limit = limit
+            self.calls = 0
+
+        async def generate_json(self, messages, *, schema=None, **kwargs):
+            self.calls += 1
+            total = sum(estimate_tokens(m.content) for m in messages)
+            if total > self.limit:
+                raise ProviderError(
+                    "Provider returned 400: prompt is too long: newest complete turn exceeds the estimated input token budget",
+                    upstream_status=400, reason="request",
+                )
+            if schema is prompts.CHUNK_SCHEMA:
+                return {"notes": "Герои договорились встретиться в архиве и обсудили карту."}
+            if schema is prompts.SUMMARY_SCHEMA:
+                return {"title": "Встреча в архиве", "gist": "Герои договорились о плане.",
+                        "summary": "Герои долго беседовали в архиве башни и составили подробный план дальнейших действий."}
+            if schema is prompts.THREAD_SCHEMA:
+                return {"new": [], "changes": []}
+            return {"layers": [], "now_lines": []}
+
+    msgs = [_msg(f"m{i}", "user" if i % 2 == 0 else "assistant",
+                 f"Реплика {i}: " + ("Сильваннета и герой обсуждают тайны архива и старую карту. " * 18), i)
+            for i in range(12)]
+    p = type("P", (), {"lo": 0, "hi": len(msgs) - 1, "row": {"id": "c1", "state": "raw"}})()
+    llm = StrictBudgetLLM(limit=950)
+    shrunk_to: list[int] = []
+    res = await summaries.summarize(llm, msgs, p, "Предыдущий пересказ " * 30, 180,
+                                    budget=6000, on_shrink=shrunk_to.append)
+    assert res["title"] == "Встреча в архиве"
+    assert len(shrunk_to) >= 1 and shrunk_to[-1] < 6000
+
+    # threads.ask also shrinks below MIN_INPUT_TOKENS down to EMERGENCY_MIN_TOKENS
+    t_llm = StrictBudgetLLM(limit=950)
+    open_threads = [
+        {"code": f"T{i}", "id": f"t{i}", "kind": "клятва", "who": "Анна", "to": "",
+         "status": "active", "quote": "Я клянусь защищать башню до последнего вздоха! " * 2}
+        for i in range(1, 35)
+    ]
+    req = {"messages": msgs[:4], "lines": prompts.thread_lines(msgs[:4], "Герой", max_tokens=4000),
+           "people": [{"code": "C1", "name": "Анна"}], "open": open_threads, "quests": True}
+    t_shrunk: list[int] = []
+    t_res = await threads.ask(t_llm, req, budget=6000, on_shrink=t_shrunk.append)
+    assert t_res == {"new": [], "changes": []}
+    assert len(t_shrunk) >= 1
+

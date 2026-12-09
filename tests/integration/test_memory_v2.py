@@ -220,3 +220,53 @@ async def test_per_chat_model_override_and_settings_chats_overview_and_export(cl
     assert iv["chapters"][0]["gist"] == "Исправленный индекс."
     tv = await view(client, imported_id, "threads")
     assert item(tv, "Я заказываю эль номер 0")["pinned"] is True
+
+
+async def test_resummarize_all_bulk_reset_and_versions_count(client, ctx, fake_llm):
+    """`resummarize`, `resummarize_all`, `bulk_start` reset failed chapters & expose `queued` + `versions_count`."""
+    from tavern.builtin_plugins.memory import store as mem_store
+
+    _, chat_id, _ = await chapter_chat(client, ctx, fake_llm, 24, {8: "*** Глава 2", 16: "*** Глава 3"}, run=True)
+    await models_on(client, summaries=True, threads=True, recall=False)
+    memory_module().WAKE_DELAY = 60
+
+    v0 = await view(client, chat_id)
+    assert len(v0["chapters"]) >= 2
+    c1, c2 = v0["chapters"][0], v0["chapters"][1]
+    assert c1["versions_count"] == 0
+
+    # Simulate a chapter stuck in failed with tries=22 (like old v1 overflow)
+    rows_db = mem_store.chapter_rows(ctx.db, chat_id)
+    r1 = next(r for r in rows_db if r["id"] == c1["id"])
+    mem_store.put_chapters(ctx.db, [{**r1, "state": "failed", "tries": 22, "error": "Provider returned 400: prompt is too long"}])
+
+    # Single resummarize resets tries/error and marks queued=True
+    r_one = await view(client, chat_id, "resummarize", chapter_id=c1["id"])
+    assert r_one["queued"] == 1
+    c1_after = next(c for c in r_one["chapters"] if c["id"] == c1["id"])
+    assert c1_after["queued"] is True and c1_after["tries"] == 0 and c1_after["error"] == "" and c1_after["state"] == "raw"
+
+    # Hand-edit c2 twice -> versions_count becomes 2 and c2 is locked
+    await view(client, chat_id, "summary_edit", chapter_id=c2["id"], text="Первый ручной пересказ главы два для теста.")
+    v1 = await view(client, chat_id)
+    assert next(c for c in v1["chapters"] if c["id"] == c2["id"])["versions_count"] == 1
+    await view(client, chat_id, "summary_edit", chapter_id=c2["id"], text="Второй ручной пересказ главы два для теста.")
+    v2 = await view(client, chat_id)
+    c2_after = next(c for c in v2["chapters"] if c["id"] == c2["id"])
+    assert c2_after["versions_count"] == 2 and c2_after["locked"] is True
+
+    # resummarize_all skips locked c2 and queues unlocked chapters
+    r_all = await view(client, chat_id, "resummarize_all")
+    assert r_all["queued"] == len([c for c in v2["chapters"] if c["state"] != "deleted" and not c["locked"]])
+    assert next(c for c in r_all["chapters"] if c["id"] == c2["id"])["queued"] is False
+
+    # bulk_start resets failed chapters + failed thread runs and returns on=True
+    mem_store.put_chapters(ctx.db, [{**r1, "state": "failed", "tries": 22, "error": "400 overflow"}])
+    mem_store.put_run(ctx.db, mem_store.THREAD_RUNS, chat_id, c1["id"], "failed", "400 overflow")
+    started = await view(client, chat_id, "bulk_start", confirmed=True)
+    assert started["on"] is True
+    assert isinstance(started["steps"], list)
+    r1_reset = next(r for r in mem_store.chapter_rows(ctx.db, chat_id) if r["id"] == c1["id"])
+    assert r1_reset["state"] == "raw" and r1_reset["tries"] == 0
+    assert c1["id"] not in mem_store.runs(ctx.db, mem_store.THREAD_RUNS, chat_id)
+

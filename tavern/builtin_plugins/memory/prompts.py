@@ -42,6 +42,7 @@ PLOT_SCHEMA: dict[str, Any] = {
 PLOT_MIN_TOKENS, PLOT_MAX_TOKENS = 300, 500
 MAX_INPUT_TOKENS = 8000  # default per-request input budget; overridden by connection/plugin settings
 MIN_INPUT_TOKENS = 1200
+EMERGENCY_MIN_TOKENS = 350
 MIN_SUMMARY_CHARS = 40
 _LETTER = re.compile(r"[^\W\d_]", re.UNICODE)
 _CYRILLIC = re.compile(r"[Ѐ-ӿ]")
@@ -95,30 +96,37 @@ def shorten(text: str, tokens: int) -> str:
     return text[:head].rstrip() + " [...] " + text[len(text) - tail:].lstrip()
 
 
+def _fit_lines_budget(max_tokens: int, overhead: int, floor: int = 80) -> int:
+    """Remaining token budget for scene lines without exceeding `max_tokens`."""
+    avail = int(max_tokens) - int(overhead)
+    if avail >= floor:
+        return avail
+    return max(40, avail)
+
+
 def chapter_lines(messages: list[dict[str, Any]], max_tokens: int = MAX_INPUT_TOKENS) -> list[str]:
     """«Name: text» for each message, strictly fitting within `max_tokens` (including speaker prefixes)."""
     raw = [(m.get("name") or m["role"], " ".join((m.get("content") or "").split())) for m in messages]
     if not raw:
         return []
-    budget = max(MIN_INPUT_TOKENS // 2, int(max_tokens))
+    budget = max(80, int(max_tokens))
     formatted = [f"{name}: {text}" for name, text in raw]
     total = sum(estimate_tokens(line) + 1 for line in formatted)
     if total <= budget:
         return formatted
     # Reserve space for speaker prefixes and shorten message bodies proportionally so total stays <= budget
     overhead = sum(estimate_tokens(f"{name}: ") + 1 for name, _ in raw)
-    avail = max(len(raw) * 16, budget - overhead)
+    avail = max(len(raw) * 8, budget - overhead)
     body_tokens = [max(1, estimate_tokens(text)) for _, text in raw]
     body_sum = sum(body_tokens)
     out: list[str] = []
     for (name, text), cost in zip(raw, body_tokens):
-        share = max(16, int(avail * cost / body_sum))
+        share = max(8, int(avail * cost / body_sum))
         out.append(f"{name}: {shorten(text, share)}")
-    # Final safety trim if rounding pushed slightly over budget
-    while len(out) > 1 and sum(estimate_tokens(line) + 1 for line in out) > budget:
-        each = max(16, (budget - overhead) // len(out) - 4)
+    # Final safety trim if rounding pushed over budget
+    if sum(estimate_tokens(line) + 1 for line in out) > budget:
+        each = max(6, (budget - overhead) // len(out) - 2)
         out = [f"{name}: {shorten(text, each)}" for name, text in raw]
-        break
     return out
 
 
@@ -137,16 +145,26 @@ def default_gist(summary: str) -> str:
 def summary_messages(messages: list[dict[str, Any]], previous: str, target_tokens: int, note: str = "",
                      max_tokens: int = MAX_INPUT_TOKENS) -> tuple[list[ChatMessage], str]:
     """The request for one chapter's summary, and the text it retells (for `problem`)."""
-    prev = shorten(previous, min(600, max(120, max_tokens // 6))) if previous else ""
-    scene_budget = max(600, max_tokens - estimate_tokens(prev) - 450)
-    lines = chapter_lines(messages, max_tokens=scene_budget)
-    source = "\n".join(lines)
+    cap = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
+    prev_budget = min(500, max(0, (cap - 500) // 4)) if cap >= 700 else 0
+    prev = shorten(previous, prev_budget) if previous and prev_budget > 0 else ""
+    context = f"The story just before this scene (for context only, do not retell it):\n{prev}\n\n" if prev else ""
+    raw_hint = language_hint(" ".join((m.get("content") or "") for m in messages[:4]))
     system = (f"You write the memory of a long roleplay chat. Retell the scene below as a summary of about "
               f"{target_tokens} tokens that a reader will use later instead of the full text. Also give:\n"
               f"- `title`: a short title of two to six words in the same language.\n"
               f"- `gist`: 1-2 short sentences (at most 35 words) stating the key events and outcome for a chapter index.\n"
-              f"{RULES.format(hint=language_hint(source))}")
-    context = f"The story just before this scene (for context only, do not retell it):\n{prev}\n\n" if prev else ""
+              f"{RULES.format(hint=raw_hint)}")
+    overhead = estimate_tokens(system) + estimate_tokens(context) + (estimate_tokens(note) + 20 if note else 0) + 220
+    scene_budget = _fit_lines_budget(cap, overhead, floor=80)
+    lines = chapter_lines(messages, max_tokens=scene_budget)
+    source = "\n".join(lines)
+    if language_hint(source) != raw_hint:
+        system = (f"You write the memory of a long roleplay chat. Retell the scene below as a summary of about "
+                  f"{target_tokens} tokens that a reader will use later instead of the full text. Also give:\n"
+                  f"- `title`: a short title of two to six words in the same language.\n"
+                  f"- `gist`: 1-2 short sentences (at most 35 words) stating the key events and outcome for a chapter index.\n"
+                  f"{RULES.format(hint=language_hint(source))}")
     user = f"{context}The scene:\n{source}"
     if note:
         user += f"\n\nYour previous answer was refused: {note}. Answer again."
@@ -156,13 +174,16 @@ def summary_messages(messages: list[dict[str, Any]], previous: str, target_token
 def chunk_summary_messages(messages: list[dict[str, Any]], chunk_idx: int, total_chunks: int,
                            max_tokens: int = MAX_INPUT_TOKENS, note: str = "") -> tuple[list[ChatMessage], str]:
     """Map step for a chapter too long for one request: compress a slice of messages into factual notes."""
-    scene_budget = max(600, max_tokens - 400)
-    lines = chapter_lines(messages, max_tokens=scene_budget)
-    source = "\n".join(lines)
+    cap = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
+    raw_hint = language_hint(" ".join((m.get("content") or "") for m in messages[:4]))
     system = (f"You are compressing part {chunk_idx} of {total_chunks} of a long roleplay scene so it can be merged into "
               f"a chapter summary later. Write dense factual prose (past tense, third person, same language"
-              f"{language_hint(source)}, 150-350 tokens) keeping all names, actions, places, objects, injuries, "
+              f"{raw_hint}, 150-350 tokens) keeping all names, actions, places, objects, injuries, "
               f"promises, secrets and outcomes. No meta talk, no lists.")
+    overhead = estimate_tokens(system) + (estimate_tokens(note) + 20 if note else 0) + 220
+    scene_budget = _fit_lines_budget(cap, overhead, floor=80)
+    lines = chapter_lines(messages, max_tokens=scene_budget)
+    source = "\n".join(lines)
     user = f"Scene part {chunk_idx}/{total_chunks}:\n{source}"
     if note:
         user += f"\n\nYour previous answer was refused: {note}. Answer again."
@@ -172,16 +193,19 @@ def chunk_summary_messages(messages: list[dict[str, Any]], chunk_idx: int, total
 def merge_chunk_summaries_messages(parts: list[str], previous: str, target_tokens: int, note: str = "",
                                    max_tokens: int = MAX_INPUT_TOKENS) -> tuple[list[ChatMessage], str]:
     """Reduce step: combine chunk notes into final {title, gist, summary}."""
-    prev = shorten(previous, min(500, max(120, max_tokens // 6))) if previous else ""
-    avail = max(600, max_tokens - estimate_tokens(prev) - 450)
+    cap = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
+    prev_budget = min(450, max(0, (cap - 500) // 4)) if cap >= 700 else 0
+    prev = shorten(previous, prev_budget) if previous and prev_budget > 0 else ""
+    context = f"The story just before this scene (for context only, do not retell it):\n{prev}\n\n" if prev else ""
     joined = "\n\n".join(f"Part {i}:\n{p}" for i, p in enumerate(parts, 1))
-    source = shorten(joined, avail)
     system = (f"You write the memory of a long roleplay chat. Merge the sequential scene notes below into one cohesive "
               f"chapter summary of about {target_tokens} tokens, plus:\n"
               f"- `title`: a short title of two to six words in the same language.\n"
               f"- `gist`: 1-2 short sentences (at most 35 words) stating the key events and outcome for a chapter index.\n"
-              f"{RULES.format(hint=language_hint(source))}")
-    context = f"The story just before this scene (for context only, do not retell it):\n{prev}\n\n" if prev else ""
+              f"{RULES.format(hint=language_hint(joined))}")
+    overhead = estimate_tokens(system) + estimate_tokens(context) + (estimate_tokens(note) + 20 if note else 0) + 220
+    avail = _fit_lines_budget(cap, overhead, floor=80)
+    source = shorten(joined, avail)
     user = f"{context}Scene notes in order:\n{source}"
     if note:
         user += f"\n\nYour previous answer was refused: {note}. Answer again."
@@ -191,14 +215,17 @@ def merge_chunk_summaries_messages(parts: list[str], previous: str, target_token
 def plot_messages(old: str, summaries: list[tuple[str, str]], note: str = "",
                   max_tokens: int = MAX_INPUT_TOKENS) -> tuple[list[ChatMessage], str]:
     """The request for «Сюжет до сих пор»: the old plot and chapter summaries in story order."""
-    old_text = shorten(old, min(700, max(200, max_tokens // 5))) if old else ""
-    avail = max(600, max_tokens - estimate_tokens(old_text) - 450)
+    cap = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
+    old_budget = min(700, max(0, (cap - 450) // 4)) if cap >= 650 else 0
+    old_text = shorten(old, old_budget) if old and old_budget > 0 else ""
     raw_source = "\n\n".join(f"{head}\n{text}" for head, text in summaries)
-    source = shorten(raw_source, avail)
     system = (f"You keep the running plot of a long roleplay chat. Write \"the story so far\" of {PLOT_MIN_TOKENS} to "
               f"{PLOT_MAX_TOKENS} tokens: the main line of events in story order, who the main characters are and "
               f"where things stand now (relationships, open goals and promises). Compress older parts more than "
-              f"newer ones.\n{RULES.format(hint=language_hint(source or old_text))}")
+              f"newer ones.\n{RULES.format(hint=language_hint(raw_source or old_text))}")
+    overhead = estimate_tokens(system) + estimate_tokens(old_text) + (estimate_tokens(note) + 20 if note else 0) + 220
+    avail = _fit_lines_budget(cap, overhead, floor=80)
+    source = shorten(raw_source, avail)
     parts = []
     if old_text:
         parts.append(f"The story so far, as it was written before:\n{old_text}")
@@ -239,11 +266,9 @@ NOW_LINE_MAX_CHARS = 300
 
 def layer_messages(scene: str, people: list[dict[str, str]], entries: list[dict[str, str]], target_tokens: int,
                    note: str = "", max_tokens: int = MAX_INPUT_TOKENS) -> tuple[list[ChatMessage], str]:
-    """The request of the development step for one closed chapter, bounded within `max_tokens`."""
-    budget = max(MIN_INPUT_TOKENS, int(max_tokens))
-    scene_budget = max(400, int(budget * 0.45))
-    scene_text = shorten(scene, scene_budget)
-    hint = language_hint(scene_text)
+    """The request of the development step for one closed chapter, strictly bounded within `max_tokens`."""
+    budget = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
+    hint = language_hint(scene)
     parts = ["You keep the memory of a long roleplay chat."]
     if people:
         parts.append(
@@ -262,24 +287,29 @@ def layer_messages(scene: str, people: list[dict[str, str]], entries: list[dict[
     parts.append(LAYER_RULES.format(hint=hint))
     parts.append('Answer as JSON: {"layers": [{"who": "<code>", "text": "..."}], '
                  '"now_lines": [{"entry": "<code>", "line": "..."}]}.')
-    rest_budget = max(300, budget - estimate_tokens(scene_text) - 500)
-    per_person = max(120, min(400, rest_budget // max(1, len(people) + len(entries))))
+    system = "\n".join(parts)
+    sys_tokens = estimate_tokens(system) + (estimate_tokens(note) + 20 if note else 0) + 220
+    usable = max(120, budget - sys_tokens)
+    scene_budget = max(80, int(usable * 0.45))
+    scene_text = shorten(scene, scene_budget)
+    rest_budget = max(40, usable - estimate_tokens(scene_text) - 20)
+    per_item = max(24, min(350, rest_budget // max(1, len(people) + len(entries))))
     user: list[str] = []
     if people:
         user.append("Characters:\n" + "\n\n".join(
-            f"{p['code']}: {p['name']}\nCard: {shorten(p['card'], per_person // 2) or '(none)'}\n"
-            f"Old layer: {shorten(p['old'], per_person) or '(none yet)'}"
+            f"{p['code']}: {p['name']}\nCard: {shorten(p['card'], max(12, per_item // 3)) or '(none)'}\n"
+            f"Old layer: {shorten(p['old'], max(16, per_item // 2)) or '(none yet)'}"
             for p in people))
     if entries:
         user.append("World entries:\n" + "\n\n".join(
-            f"{e['code']}: {e['title']}\nText: {shorten(e['text'], min(200, per_person // 2))}\n"
-            f"Old line: {e['old'] or '(none)'}"
+            f"{e['code']}: {e['title']}\nText: {shorten(e['text'], min(180, max(12, per_item // 3)))}\n"
+            f"Old line: {shorten(e['old'], max(12, per_item // 3)) or '(none)'}"
             for e in entries))
     user.append(f"The scene that just ended:\n{scene_text}")
     text = "\n\n".join(user)
     if note:
         text += f"\n\nYour previous answer was refused: {note}. Answer again."
-    return [ChatMessage("system", "\n".join(parts)), ChatMessage("user", text)], scene_text
+    return [ChatMessage("system", system), ChatMessage("user", text)], scene_text
 
 
 def compress_messages(name: str, text: str, target_tokens: int) -> list[ChatMessage]:
@@ -355,20 +385,25 @@ def thread_lines(messages: list[dict[str, Any]], user_name: str = "",
             " ".join((m.get("content") or "").split())) for m in messages]
     if not raw:
         return []
-    budget = max(MIN_INPUT_TOKENS // 2, int(max_tokens))
+    budget = max(80, int(max_tokens))
     formatted = [f"№{n} {name}: {text}" for n, name, text in raw]
     if sum(estimate_tokens(line) + 1 for line in formatted) <= budget:
         return formatted
     overhead = sum(estimate_tokens(f"№{n} {name}: ") + 1 for n, name, _ in raw)
-    avail = max(len(raw) * 16, budget - overhead)
+    avail = max(len(raw) * 8, budget - overhead)
     costs = [max(1, estimate_tokens(text)) for _, _, text in raw]
     total = sum(costs)
-    return [f"№{n} {name}: {shorten(text, max(16, int(avail * c / total)))}" for (n, name, text), c in zip(raw, costs)]
+    out = [f"№{n} {name}: {shorten(text, max(8, int(avail * c / total)))}" for (n, name, text), c in zip(raw, costs)]
+    if sum(estimate_tokens(line) + 1 for line in out) > budget:
+        each = max(6, (budget - overhead) // len(out) - 2)
+        out = [f"№{n} {name}: {shorten(text, each)}" for n, name, text in raw]
+    return out
 
 
 def thread_messages(lines: list[str], people: list[dict[str, str]], open_threads: list[dict[str, str]], *,
                     quests: bool = True, max_tokens: int = MAX_INPUT_TOKENS) -> list[ChatMessage]:
-    """The request of the threads step for one closed chapter (or status review), bounded within `max_tokens`."""
+    """The request of the threads step for one closed chapter (or status review), strictly bounded within `max_tokens`."""
+    cap = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
     hint = language_hint("\n".join(lines))
     system = "\n".join([
         "You keep the memory of a long roleplay chat: commitments, vows, promises, deals, debts, secrets, threats, "
@@ -394,13 +429,27 @@ def thread_messages(lines: list[str], people: list[dict[str, str]], open_threads
         '"changes": [{"id": "T1", "status": "kept", "message_no": 15, "note": "..."}]}.',
     ])
     people_block = "People:\n" + "\n".join(f"{p['code']}: {p['name']}" for p in people)
+    base_overhead = estimate_tokens(system) + estimate_tokens(people_block) + 220
+    usable = max(120, cap - base_overhead)
     open_block = ""
     if open_threads:
-        open_block = "Open records:\n" + "\n".join(
-            f"{t['code']}: {t['kind']} of {t['who']}{' to ' + t['to'] if t['to'] else ''} ({t['status']}): "
-            f"«{shorten(t['quote'], 80)}»" for t in open_threads)
-    overhead = estimate_tokens(system) + estimate_tokens(people_block) + estimate_tokens(open_block) + 200
-    scene_budget = max(500, int(max_tokens) - overhead)
+        open_cap = int(usable * (0.25 if usable < 260 else 0.35))
+        quote_cap = min(60, max(16, open_cap // max(1, min(len(open_threads), 12))))
+        kept_open: list[str] = []
+        used_open = 6
+        for t in open_threads:
+            entry = (f"{t['code']}: {t['kind']} of {t['who']}{' to ' + t['to'] if t['to'] else ''} ({t['status']}): "
+                     f"«{shorten(t['quote'], quote_cap)}»")
+            cost = estimate_tokens(entry) + 1
+            if kept_open and used_open + cost > open_cap:
+                break
+            if not kept_open and cost > open_cap and open_cap < 40:
+                break
+            kept_open.append(entry)
+            used_open += cost
+        if kept_open:
+            open_block = "Open records:\n" + "\n".join(kept_open)
+    scene_budget = max(80, usable - estimate_tokens(open_block) - 20)
     scene_text = shorten("\n".join(lines), scene_budget)
     user = [people_block]
     if open_block:
@@ -447,13 +496,29 @@ def face_messages(lines: list[str], main: list[str], known: list[dict[str, Any]]
         "An empty list is fine.",
     ])
     known_block = ""
-    if known:
-        known_block = "Known side characters:\n" + "\n\n".join(
-            f"{f['code']}: {f['name']}{' (also: ' + ', '.join(f['aliases']) + ')' if f['aliases'] else ''}"
-            f"{' [locked]' if f['locked'] else ''}\nCard: {f['card'] or '(empty)'}" for f in known)
     main_line = f"Main characters: {', '.join(main) if main else '(none)'}"
-    overhead = estimate_tokens(system) + estimate_tokens(main_line) + estimate_tokens(known_block) + 200
-    scene = shorten(raw_scene, max(500, int(max_tokens) - overhead))
+    cap = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
+    base_overhead = estimate_tokens(system) + estimate_tokens(main_line) + (estimate_tokens(note) + 20 if note else 0) + 220
+    usable = max(120, cap - base_overhead)
+    if known:
+        known_cap = int(usable * 0.35)
+        card_cap = min(120, max(20, known_cap // max(1, min(len(known), 8))))
+        kept_known: list[str] = []
+        used_known = 6
+        for f in known:
+            entry = (
+                f"{f['code']}: {f['name']}{' (also: ' + ', '.join(f['aliases']) + ')' if f['aliases'] else ''}"
+                f"{' [locked]' if f['locked'] else ''}\nCard: {shorten(f['card'], card_cap) or '(empty)'}"
+            )
+            cost = estimate_tokens(entry) + 2
+            if kept_known and used_known + cost > known_cap:
+                break
+            kept_known.append(entry)
+            used_known += cost
+        if kept_known:
+            known_block = "Known side characters:\n" + "\n\n".join(kept_known)
+    scene_budget = max(80, usable - estimate_tokens(known_block) - 20)
+    scene = shorten(raw_scene, scene_budget)
     user = [main_line]
     if known_block:
         user.append(known_block)

@@ -103,6 +103,32 @@ def ask_resummarize(db: Database, chat_id: str, path: list[dict[str, Any]], chap
     storage.set("force", sorted({*storage.get("force", []), placed.row["id"]}))
 
 
+def ask_resummarize_all(db: Database, chat_id: str, path: list[dict[str, Any]], storage: Any) -> int:
+    """«Пересказать все главы заново»: reset failure counters and queue every unlocked live chapter on the branch."""
+    sums = store.current_summaries(db, chat_id)
+    rows = chapters.placed(store.chapter_rows(db, chat_id), path)
+    ids: list[str] = []
+    reset_rows: list[dict[str, Any]] = []
+    for p in rows:
+        r = p.row
+        if r["state"] == "deleted":
+            continue
+        cur = sums.get(r["id"])
+        if cur is not None and cur["locked"]:
+            continue
+        ids.append(r["id"])
+        if r.get("tries") or r.get("error") or r["state"] == "failed":
+            new_state = "summarized" if cur is not None else "raw"
+            reset_rows.append({**r, "tries": 0, "error": "", "failed_at": "",
+                               "state": new_state if r["state"] == "failed" else r["state"]})
+    if not ids:
+        raise chapters.ChapterError("Нет глав для пересказа (глав ещё нет или все под замком)")
+    if reset_rows:
+        store.put_chapters(db, reset_rows)
+    storage.set("force", sorted({*storage.get("force", []), *ids}))
+    return len(ids)
+
+
 def plot_edit(db: Database, chat_id: str, path: list[dict[str, Any]], payload: dict[str, Any], storage: Any) -> None:
     """«Сюжет до сих пор» by hand: a new version of this branch (at the current one's anchor), locked."""
     text = _body(payload, "сюжет")

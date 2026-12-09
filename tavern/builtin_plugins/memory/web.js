@@ -3,11 +3,13 @@
 // «Последний ответ: что ушло модели» diagnostics, free-form Thread kinds with one-tap status buttons, visible run errors.
 export default function setup(t) {
   let cache = { chatId: "", view: null, state: null, job: null };
+  let chaptersTick = 0;
   let layersTick = 0;
   let threadsTick = 0;
   let facesTick = 0;
   let focusId = "";
   let loading = false;
+  let reloadAgain = false;
 
   const reload = async () => {
     const chatId = t.chatId();
@@ -16,7 +18,10 @@ export default function setup(t) {
       t.refresh();
       return;
     }
-    if (loading) return;
+    if (loading) {
+      reloadAgain = true;
+      return;
+    }
     loading = true;
     try {
       const [view, state] = await Promise.all([t.call("chapters", { chat_id: chatId }), t.call("state", { chat_id: chatId })]);
@@ -26,6 +31,10 @@ export default function setup(t) {
     } finally {
       loading = false;
       t.refresh();
+      if (reloadAgain) {
+        reloadAgain = false;
+        reload();
+      }
     }
   };
 
@@ -161,8 +170,13 @@ export default function setup(t) {
       const tail = state.tail_pieces ? ` (+${state.tail_pieces} в хвосте)` : "";
       parts.push(`векторы: ${state.vectors} из ${state.pieces}${tail}`);
     }
+    if (!state.models_allowed) parts.push("доступ к моделям выключен (Настройки → Дополнения → Память++ → Модели)");
     if (job && job.paused) parts.push("пауза: идёт ваш запрос");
-    else if (job && job.running) parts.push("работаю в фоне…");
+    else if (job && job.running) {
+      const step = job.note ? `: ${job.note}${job.total ? ` (${job.done}/${job.total})` : ""}` : "";
+      parts.push(`работаю в фоне${step}…`);
+    } else if (job && job.queued) parts.push("в очереди на запуск…");
+    else if (job && job.note) parts.push(job.note);
     if (job && job.error) parts.push(job.error);
     return parts.join(". ");
   }
@@ -211,6 +225,10 @@ export default function setup(t) {
       if (focusId) focusId = "";
       loadBoard();
     }, [chatId]);
+
+    useEffect(() => {
+      if (embedded) loadBoard();
+    }, [chaptersTick]);
 
     useEffect(() => {
       if (!embedded && mine()) {
@@ -475,7 +493,12 @@ export default function setup(t) {
         <div class="memory-actions">
           <button disabled=${busy || draft === null || !text.trim() || text === m.text}
             onClick=${async () => { if (await call("layer_edit", { target: m.target, text })) setDraft(null); }}>Сохранить</button>
-          <button disabled=${busy || !m.text} aria-expanded=${!!versions} onClick=${toggleVersions}>Версии</button>
+          ${(() => {
+            const prevCount = Math.max(0, (m.versions_count || 0) - 1);
+            return html`<button disabled=${busy || prevCount === 0} aria-expanded=${!!versions}
+              title=${prevCount === 0 ? "Предыдущих версий пока нет" : `Предыдущих версий: ${prevCount}`}
+              onClick=${toggleVersions}>Версии (${prevCount})</button>`;
+          })()}
           <button disabled=${busy || !m.text} aria-expanded=${!!chats} onClick=${openTransfer}>Перенести в другой чат…</button>
         </div>
         ${m.text && html`<label class="memory-switch"><input type="checkbox" checked=${m.locked} disabled=${busy}
@@ -915,7 +938,12 @@ export default function setup(t) {
         <div class="memory-actions">
           <button disabled=${busy || !changed || !String(value("name")).trim() || !String(value("card")).trim()}
             onClick=${save}>Сохранить</button>
-          <button disabled=${busy} aria-expanded=${!!versions} onClick=${toggleVersions}>Версии</button>
+          ${(() => {
+            const prevCount = Math.max(0, (f.versions_count || 0) - 1);
+            return html`<button disabled=${busy || prevCount === 0} aria-expanded=${!!versions}
+              title=${prevCount === 0 ? "Предыдущих версий пока нет" : `Предыдущих версий: ${prevCount}`}
+              onClick=${toggleVersions}>Версии (${prevCount})</button>`;
+          })()}
           ${f.character_id
             ? (!embedded && html`<button disabled=${busy} onClick=${() => { if (onCloseWindow) onCloseWindow(); t.openCharacter(f.character_id); }}>Открыть персонажа</button>`)
             : html`<button disabled=${busy || f.deleted} onClick=${makeReal}>Сделать настоящим персонажем</button>`}
@@ -963,16 +991,31 @@ export default function setup(t) {
     const load = async () => {
       try { const got = await t.call("bulk_state", { chat_id: chatId }); setInfo(got); } catch (e) { /* empty */ }
     };
-    useEffect(() => { load(); }, [chatId, state && state.job && state.job.running, state && state.job && state.job.done]);
+    const job = state && state.job;
+    useEffect(() => { load(); }, [chatId, chaptersTick, job && job.running, job && job.queued, job && job.done, job && job.note]);
     const start = async () => {
       setBusy(true);
       try {
         const e = await t.call("bulk_estimate", { chat_id: chatId });
-        if (!e.steps.length && !e.embed_tokens) { ui.toast("Этот чат уже весь разобран."); return; }
+        if (!e.steps.length && !e.embed_tokens) {
+          if (e.off && e.off.length) {
+            ui.toast(`Нечего разбирать: выключено в настройках дополнения (${e.off.join(", ")}).`);
+          } else {
+            ui.toast("Этот чат уже весь разобран.");
+          }
+          return;
+        }
+        if (e.requests > 0 && !state.models_allowed) {
+          ui.toast("Разрешите дополнению «Память++» доступ к моделям в Настройки → Дополнения.", "error");
+          return;
+        }
         const hint = [...priceLines(e), e.off.length ? "Выключено: " + e.off.join(", ") : ""].filter(Boolean).join("\n");
         const ok = await ui.ask(`Разобрать весь чат? Запросы: ${e.requests}, оценка: ${e.price_text}`, { ok: "Начать", hint });
         if (!ok) return;
-        setInfo(await t.call("bulk_start", { chat_id: chatId, confirmed: true }));
+        const started = await t.call("bulk_start", { chat_id: chatId, confirmed: true });
+        setInfo(started);
+        if (started && started.warning) ui.toast(started.warning, "error");
+        else ui.toast("Разбор чата запущен в фоне");
         if (onDone) onDone();
       } catch (e) {
         ui.toast(e.message, "error");
@@ -982,18 +1025,27 @@ export default function setup(t) {
     };
     const stop = async () => {
       setBusy(true);
-      try { setInfo(await t.call("bulk_stop", { chat_id: chatId })); } catch (e) { ui.toast(e.message, "error"); } finally { setBusy(false); }
+      try {
+        setInfo(await t.call("bulk_stop", { chat_id: chatId }));
+        ui.toast("Разбор остановлен");
+        if (onDone) onDone();
+      } catch (e) { ui.toast(e.message, "error"); } finally { setBusy(false); }
     };
-    if (!state.enabled && !(info && info.running)) return null;
-    if (info && info.running) {
-      return html`<div class="memory-bulk">
+    const bulkOn = Boolean(info && info.on);
+    const stepsText = info && Array.isArray(info.steps) && info.steps.length
+      ? info.steps.map((s) => `${s.name}: ${s.done}/${s.total}`).join(" · ")
+      : "";
+    const spentText = info && info.spent && info.spent.text ? info.spent.text : "";
+    if (!state.enabled && !bulkOn) return null;
+    if (bulkOn) {
+      return html`<div class="memory-bulk" data-slot="memory-bulk">
         <button disabled=${busy} onClick=${stop}>Остановить разбор</button>
-        <p class="muted memory-hint">Разобрано глав: ${info.done} из ${info.total}${info.failed ? ` (с ошибкой: ${info.failed})` : ""}${info.spent_text ? " · " + info.spent_text : ""}.</p>
+        <p class="muted memory-hint">${stepsText || "Идёт разбор чата…"}${info.failed ? ` (с ошибкой: ${info.failed})` : ""}${spentText ? " · " + spentText : ""}.</p>
       </div>`;
     }
-    return html`<div class="memory-bulk">
+    return html`<div class="memory-bulk" data-slot="memory-bulk">
       <button disabled=${busy} onClick=${start}>Разобрать весь чат…</button>
-      ${info && !info.running && info.spent_text && html`<p class="muted memory-hint">Прошлый разбор: ${info.done} из ${info.total} глав · ${info.spent_text}</p>`}
+      ${info && !bulkOn && spentText && html`<p class="muted memory-hint">Прошлый разбор: ${stepsText ? stepsText + " · " : ""}${spentText}</p>`}
     </div>`;
   }
 
@@ -1007,10 +1059,25 @@ export default function setup(t) {
     const ask = async (text, ok) => ui.ask(text, { ok, danger: true });
     const chip = { raw: view.summaries_on ? "без пересказа" : "", summarized: "пересказ", stale: "устарела",
       failed: "ошибка", deleted: "удалена" };
+    const canResummarizeAll = view.chapters.some((c) => c.state !== "deleted" && !c.locked);
+    const resummarizeAll = async () => {
+      const ok = await ui.ask(
+        "Пересказать заново все разблокированные главы этого чата? Предыдущие пересказы останутся в «Версиях».",
+        { ok: "Пересказать все" },
+      );
+      if (!ok) return;
+      const got = await call("resummarize_all");
+      if (got) {
+        if (got.warning) ui.toast(got.warning, "error");
+        else ui.toast(`В очередь на пересказ поставлено глав: ${got.queued || 0}`);
+      }
+    };
     return html`<div class="memory-chapters">
       <div class="memory-toolbar">
         <button disabled=${busy || !view.undo} onClick=${() => call("undo")}
           title="Отменить последнее ручное изменение глав">↶ ${view.undo ? "Отменить: " + view.undo : "Отменить"}</button>
+        <button disabled=${busy || !canResummarizeAll} onClick=${resummarizeAll}
+          title=${canResummarizeAll ? "Поставить все разблокированные главы в очередь на пересказ" : "Нет глав для пересказа"}>Пересказать все главы заново</button>
       </div>
       <${Plot} ui=${ui} chatId=${chatId} view=${view} busy=${busy} call=${call} />
       <${Members} ui=${ui} chatId=${chatId} view=${view} busy=${busy} />
@@ -1020,7 +1087,7 @@ export default function setup(t) {
           <button class="memory-row" aria-expanded=${open === c.id} onClick=${() => setOpen(open === c.id ? "" : c.id)}>
             <span class="memory-row-main"><strong>${c.number ? "Глава " + c.number : "Глава (удалена)"}</strong>
               <span class="muted"> · №${c.first_no}–№${c.last_no}${c.title ? " · " + c.title : ""}</span></span>
-            ${(chip[c.state] || c.locked) && html`<span class="memory-state">${c.locked ? "🔒 " : ""}${chip[c.state] || ""}</span>`}
+            ${(c.queued || chip[c.state] || c.locked) && html`<span class="memory-state">${c.locked ? "🔒 " : ""}${c.queued ? "в очереди…" : (chip[c.state] || "")}</span>`}
           </button>
           ${open === c.id && html`<div class="memory-sheet">
             <p class="muted">${c.count} сообщений. Граница: ${c.reason || "—"}${c.by === "hand" ? " (вручную)" : c.by === "model" ? " (модель)" : ""}.</p>
@@ -1091,11 +1158,21 @@ export default function setup(t) {
       <div class="memory-actions">
         <button disabled=${busy || draft === null || !text.trim() || text === c.summary}
           onClick=${async () => { await call("summary_edit", { chapter_id: c.id, text }); setDraft(null); }}>Сохранить</button>
-        <button disabled=${busy || c.locked}
-          title=${c.locked ? "Сначала снимите замок" : "Пересказать эту главу моделью ещё раз"}
-          onClick=${() => call("resummarize", { chapter_id: c.id })}>Пересказать заново</button>
-        <button disabled=${busy} aria-expanded=${!!versions}
-          onClick=${() => (versions ? setVersions(null) : loadVersions())}>Версии</button>
+        <button disabled=${busy || c.locked || c.queued}
+          title=${c.locked ? "Сначала снимите замок" : c.queued ? "Глава уже в очереди на пересказ" : "Пересказать эту главу моделью ещё раз"}
+          onClick=${async () => {
+            const got = await call("resummarize", { chapter_id: c.id });
+            if (got) {
+              if (got.warning) ui.toast(got.warning, "error");
+              else ui.toast("Глава поставлена в очередь на пересказ");
+            }
+          }}>${c.queued ? "В очереди…" : "Пересказать заново"}</button>
+        ${(() => {
+          const prevCount = Math.max(0, (c.versions_count || 0) - 1);
+          return html`<button disabled=${busy || prevCount === 0} aria-expanded=${!!versions}
+            title=${prevCount === 0 ? "Предыдущих версий пока нет" : `Предыдущих версий: ${prevCount}`}
+            onClick=${() => (versions ? setVersions(null) : loadVersions())}>Версии (${prevCount})</button>`;
+        })()}
       </div>
       ${c.summary && html`<label class="memory-switch"><input type="checkbox" checked=${c.locked} disabled=${busy}
         onChange=${(e) => call("summary_lock", { chapter_id: c.id, locked: e.target.checked })} />
@@ -1140,7 +1217,12 @@ export default function setup(t) {
             onClick=${async () => { await call("plot_edit", { text }); setDraft(null); }}>Сохранить</button>
           <button disabled=${busy || !!(plot && plot.locked)} onClick=${() => call("plot_rebuild")}
             title=${plot && plot.locked ? "Сначала снимите замок" : "Собрать заново из пересказов глав"}>Пересобрать</button>
-          <button disabled=${busy || !plot} aria-expanded=${!!versions} onClick=${toggleVersions}>Версии</button>
+          ${(() => {
+            const prevCount = plot ? Math.max(0, (plot.versions_count || 0) - 1) : 0;
+            return html`<button disabled=${busy || prevCount === 0} aria-expanded=${!!versions}
+              title=${prevCount === 0 ? "Предыдущих версий пока нет" : `Предыдущих версий: ${prevCount}`}
+              onClick=${toggleVersions}>Версии (${prevCount})</button>`;
+          })()}
         </div>
         ${plot && html`<label class="memory-switch"><input type="checkbox" checked=${plot.locked} disabled=${busy}
           onChange=${(e) => call("plot_lock", { locked: e.target.checked })} /> 🔒 Под замком</label>`}
@@ -1226,15 +1308,20 @@ export default function setup(t) {
   });
 
   t.on("job", (event) => {
-    if (event.owner !== t.id || event.key !== "chat:" + t.chatId()) return;
-    cache = { ...cache, chatId: t.chatId(), job: event };
-    if (cache.state) cache = { ...cache, state: { ...cache.state, job: event } };
-    t.refresh();
-    if (!event.running && !event.queued) reload();
+    if (event.owner !== t.id) return;
+    chaptersTick += 1;
+    if (event.key === "chat:" + t.chatId()) {
+      cache = { ...cache, chatId: t.chatId(), job: event };
+      if (cache.state) cache = { ...cache, state: { ...cache.state, job: event } };
+      t.refresh();
+      if (!event.running && !event.queued) reload();
+    } else {
+      t.refresh();
+    }
   });
   t.on("chat", () => { cache = { chatId: "", view: null, state: null, job: null }; reload(); });
   t.on("message", () => { setTimeout(reload, 2500); });
-  t.onNotice("chapters", () => reload());
+  t.onNotice("chapters", () => { chaptersTick += 1; reload(); });
   t.onNotice("layers", (data) => {
     if (!data || data.chat_id === t.chatId()) { layersTick += 1; t.refresh(); }
   });

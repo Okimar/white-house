@@ -246,26 +246,51 @@ def plan(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed,
 
 
 async def make(llm: Any, scene: str, people: list[dict[str, Any]], entries: list[dict[str, Any]],
-               target: int, *, budget: int = prompts.MAX_INPUT_TOKENS) -> tuple[dict[str, str], dict[str, str]]:
-    """The request with adaptive shrink-on-overflow + self-compression of long layers."""
-    current_budget = max(prompts.MIN_INPUT_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
+               target: int, *, budget: int = prompts.MAX_INPUT_TOKENS,
+               on_shrink: Any = None) -> tuple[dict[str, str], dict[str, str]]:
+    """The request with adaptive shrink-on-overflow, batch splitting, and self-compression of long layers."""
+    from tavern.core.llm import is_context_overflow
+
+    current_budget = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
     note = ""
     source = scene
     layers_map: dict[str, str] = {}
     lines_map: dict[str, str] = {}
-    shrink_left = 3
+    shrink_left = 5
     attempt = 0
     while attempt < 2:
         messages, source = prompts.layer_messages(scene, people, entries, target, note, max_tokens=current_budget)
         try:
             value = await llm.generate_json(messages, schema=prompts.LAYER_SCHEMA)
         except ProviderError as exc:
-            from tavern.core.llm import is_context_overflow
-
-            if is_context_overflow(exc) and shrink_left > 0 and current_budget > prompts.MIN_INPUT_TOKENS:
-                current_budget = max(prompts.MIN_INPUT_TOKENS, current_budget // 2)
+            if is_context_overflow(exc) and shrink_left > 0 and current_budget > prompts.EMERGENCY_MIN_TOKENS:
+                current_budget = max(prompts.EMERGENCY_MIN_TOKENS, current_budget // 2)
                 shrink_left -= 1
+                if on_shrink is not None:
+                    on_shrink(current_budget)
                 continue
+            if is_context_overflow(exc) and (len(people) > 1 or (people and entries) or len(entries) > 1):
+                merged_layers: dict[str, str] = {}
+                merged_lines: dict[str, str] = {}
+                if len(people) > 1:
+                    mid = len(people) // 2
+                    l1, n1 = await make(llm, scene, people[:mid], entries, target, budget=current_budget, on_shrink=on_shrink)
+                    l2, n2 = await make(llm, scene, people[mid:], [], target, budget=current_budget, on_shrink=on_shrink)
+                    merged_layers.update(l1)
+                    merged_layers.update(l2)
+                    merged_lines.update(n1)
+                    merged_lines.update(n2)
+                    return merged_layers, merged_lines
+                if people and entries:
+                    l1, _ = await make(llm, scene, people, [], target, budget=current_budget, on_shrink=on_shrink)
+                    _, n2 = await make(llm, scene, [], entries, target, budget=current_budget, on_shrink=on_shrink)
+                    return l1, n2
+                mid = len(entries) // 2
+                _, n1 = await make(llm, scene, [], entries[:mid], target, budget=current_budget, on_shrink=on_shrink)
+                _, n2 = await make(llm, scene, [], entries[mid:], target, budget=current_budget, on_shrink=on_shrink)
+                merged_lines.update(n1)
+                merged_lines.update(n2)
+                return merged_layers, merged_lines
             raise
         layers_map = _pick(people, value.get("layers") or [], "who", "text")
         lines_map = _pick(entries, value.get("now_lines") or [], "entry", "line")
@@ -282,11 +307,16 @@ async def make(llm: Any, scene: str, people: list[dict[str, Any]], entries: list
         if not text:
             continue
         if estimate_tokens(text) > target * COMPRESS_OVER:
-            value = await llm.generate_json(prompts.compress_messages(person["name"], text, target),
-                                            schema=prompts.COMPRESS_SCHEMA)
-            shorter = str(value.get("text") or "").strip()
-            if shorter and not prompts.wrong_language(shorter, source):
-                text = shorter
+            try:
+                value = await llm.generate_json(
+                    prompts.compress_messages(person["name"], prompts.shorten(text, max(200, current_budget - 200)), target),
+                    schema=prompts.COMPRESS_SCHEMA,
+                )
+                shorter = str(value.get("text") or "").strip()
+                if shorter and not prompts.wrong_language(shorter, source):
+                    text = shorter
+            except ProviderError:
+                pass
             text = prompts.cut_to(text, int(target * COMPRESS_OVER))
         out_layers[person["target"]] = text[:MAX_TEXT]
     out_lines: dict[str, str] = {}
@@ -335,25 +365,36 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
     job.progress(sum(1 for p in live if (runs.get(p.row["id"]) or {}).get("state") == "done"), len(live), "развитие")
     target = dev_tokens(settings)
     budget = clients.input_budget("development")
+    on_shrink = (lambda b: clients.note_budget("development", b)) if hasattr(clients, "note_budget") else None
     try:
         client = clients.get("development")
         try:
-            layers_out, lines_out = await job.step(lambda: make(client, scene, people, entries, target, budget=budget))
-        except TypeError:  # tests monkeypatching `layers.make` with v1 5-arg signature
-            layers_out, lines_out = await job.step(lambda: make(client, scene, people, entries, target))
+            layers_out, lines_out = await job.step(
+                lambda: make(client, scene, people, entries, target, budget=budget, on_shrink=on_shrink))
+        except TypeError:  # tests monkeypatching `layers.make` with older signature
+            try:
+                layers_out, lines_out = await job.step(lambda: make(client, scene, people, entries, target, budget=budget))
+            except TypeError:
+                layers_out, lines_out = await job.step(lambda: make(client, scene, people, entries, target))
     except PluginRefused as exc:
         return "blocked", None, exc.message
     except ProviderError as exc:
         if exc.upstream_status == 429:
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", None, ""
-        return _failed(db, chat_id, chosen, exc, runs)
+        res = _failed(db, chat_id, chosen, exc, runs)
+        api.notify("layers", chat_id=chat_id)
+        return res
     except AppError as exc:
         if exc.code == "no_connection":
             return "blocked", None, "нет подключения к модели для развития"
-        return _failed(db, chat_id, chosen, exc, runs)
+        res = _failed(db, chat_id, chosen, exc, runs)
+        api.notify("layers", chat_id=chat_id)
+        return res
     except StructuredOutputError as exc:
-        return _failed(db, chat_id, chosen, exc, runs)
+        res = _failed(db, chat_id, chosen, exc, runs)
+        api.notify("layers", chat_id=chat_id)
+        return res
     anchor = chosen.row["last_id"]
     old = {p["target"]: p["old"] for p in people}
     for who, text in layers_out.items():
@@ -386,12 +427,17 @@ def view(api: Any, chat_id: str, storage: Any) -> dict[str, Any]:
     path_ids = {m["id"] for m in path}
     flags = store.member_flags(db, chat_id)
     layers = store.anchored_for_path(db, chat_id, DEV, path_ids)
+    ver_counts: dict[str, int] = {}
+    for r in db.fetchall("SELECT target, anchor_id FROM p_memory_texts WHERE chat_id = ? AND kind = ?", (chat_id, DEV)):
+        if r["anchor_id"] in path_ids:
+            ver_counts[r["target"]] = ver_counts.get(r["target"], 0) + 1
     members = []
     for who in targets(ctx, chat_id, faces=True):
         row = layers.get(who["target"])
         members.append({**who, "no_layer": bool(flags.get(who["target"], {}).get("no_layer")),
                         "text": row["text"] if row else "", "by": row["by"] if row else "",
-                        "locked": bool(row and row["locked"]), "id": row["id"] if row else ""})
+                        "locked": bool(row and row["locked"]), "id": row["id"] if row else "",
+                        "versions_count": ver_counts.get(who["target"], 0)})
     lines = []
     for block_id, row in store.anchored_for_path(db, chat_id, NOW, path_ids).items():
         if not row["text"].strip():

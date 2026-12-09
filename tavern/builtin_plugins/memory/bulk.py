@@ -187,9 +187,23 @@ def is_on(api: Any, chat_id: str) -> bool:
 
 
 def start(api: Any, chat_id: str) -> dict[str, Any]:
-    """Remember that the user agreed to the price, and switch memory on in the chat. The caller wakes the job."""
+    """Remember that the user agreed to the price, reset failed chapters/runs, and switch memory on. The caller wakes the job."""
+    db = api.ctx.db
+    path = api.ctx.chats.active_path(chat_id)
+    sums = store.current_summaries(db, chat_id)
+    reset_rows = []
+    for p in chapters.placed(store.chapter_rows(db, chat_id), path):
+        r = p.row
+        if r["state"] != "deleted" and (r["state"] == "failed" or r.get("error") or r.get("tries")):
+            new_state = "summarized" if r["id"] in sums else "raw"
+            reset_rows.append({**r, "state": new_state if r["state"] == "failed" else r["state"],
+                               "tries": 0, "error": "", "failed_at": ""})
+    if reset_rows:
+        store.put_chapters(db, reset_rows)
+    for table in (store.LAYER_RUNS, store.THREAD_RUNS, store.FACE_RUNS):
+        store.reset_runs(db, table, chat_id, only_failed=True)
     found = estimate(api, chat_id)
-    store.set_enabled(api.ctx.db, chat_id, True)
+    store.set_enabled(db, chat_id, True)
     api.storage(chat_id).set(KEY, {"on": True, "started": now_iso(), "estimate": {
         "requests": found["requests"], "price_text": found["price_text"], "cost": found["cost"]}})
     return found

@@ -35,6 +35,8 @@ ACTIONS: dict[str, tuple[str, bool, str]] = {
     "plot_versions": ("{chat_id} -> every version of the plot on this branch", True, ""),
     "resummarize": ("{chat_id, chapter_id} -> reset error/tries and re-summarize the chapter in the background",
                     False, ""),
+    "resummarize_all": ("{chat_id} -> reset errors/tries and queue all unlocked chapters on the branch for re-summarization",
+                        False, ""),
     "plot_rebuild": ("{chat_id} -> rebuild «Сюжет до сих пор» from summaries in the background", False, ""),
     "member_set": ("{chat_id, character_id, remembers_all?, no_layer?} -> member memory visibility & layer toggle",
                    False, ""),

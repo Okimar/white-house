@@ -111,16 +111,19 @@ async def ask(llm: Any, build: Callable[[str], tuple[list[Any], str]], schema: d
 
 
 async def ask_with_shrink(llm: Any, build: Callable[[str, int], tuple[list[Any], str]], schema: dict[str, Any],
-                          key: str, target: int, budget: int) -> dict[str, Any]:
-    """Run `ask(...)` and halve `budget` up to 3 times if the provider rejects the prompt as too long."""
-    current = max(prompts.MIN_INPUT_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
-    for attempt in range(4):
+                          key: str, target: int, budget: int,
+                          on_shrink: Callable[[int], None] | None = None) -> dict[str, Any]:
+    """Run `ask(...)` and halve `budget` up to 5 times if the provider rejects the prompt as too long."""
+    current = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
+    for attempt in range(6):
         try:
             return await ask(llm, lambda note, b=current: build(note, b), schema, key, target)
         except ProviderError as exc:
-            if not is_context_overflow(exc) or attempt == 3 or current <= prompts.MIN_INPUT_TOKENS:
+            if not is_context_overflow(exc) or attempt == 5 or current <= prompts.EMERGENCY_MIN_TOKENS:
                 raise
-            current = max(prompts.MIN_INPUT_TOKENS, current // 2)
+            current = max(prompts.EMERGENCY_MIN_TOKENS, current // 2)
+            if on_shrink is not None:
+                on_shrink(current)
     raise AssertionError("unreachable")
 
 
@@ -142,17 +145,24 @@ def _split_chunks(messages: list[dict[str, Any]], chunk_budget: int) -> list[lis
 
 
 async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, previous: str, target: int,
-                    *, budget: int = prompts.MAX_INPUT_TOKENS) -> dict[str, str]:
+                    *, budget: int = prompts.MAX_INPUT_TOKENS,
+                    on_shrink: Callable[[int], None] | None = None) -> dict[str, str]:
     """One chapter's summary: {"title", "gist", "summary"}. Uses chunked map-reduce for long chapters or 400 overflows."""
     messages = chapter_messages(path, p)
-    effective = max(prompts.MIN_INPUT_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
+    effective = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
     total_tokens = sum(estimate_tokens(m.get("content") or "") + 12 for m in messages)
+
+    def _note_shrink(new_b: int) -> None:
+        nonlocal effective
+        effective = min(effective, new_b)
+        if on_shrink is not None:
+            on_shrink(new_b)
 
     async def single_pass(pass_budget: int) -> dict[str, str]:
         value = await ask_with_shrink(
             llm,
             lambda note, b: prompts.summary_messages(messages, previous, target, note, max_tokens=b),
-            prompts.SUMMARY_SCHEMA, "summary", target, pass_budget,
+            prompts.SUMMARY_SCHEMA, "summary", target, pass_budget, on_shrink=_note_shrink,
         )
         text = str(value["summary"]).strip()
         gist = str(value.get("gist") or "").strip() or prompts.default_gist(text)
@@ -165,25 +175,44 @@ async def summarize(llm: Any, path: list[dict[str, Any]], p: chapters.Placed, pr
             if not is_context_overflow(exc) or len(messages) <= 1:
                 raise
             # Even halved budget overflowed on a dense chapter: fall through to sequential chunking
-            effective = max(prompts.MIN_INPUT_TOKENS, effective // 2)
+            effective = max(prompts.EMERGENCY_MIN_TOKENS, effective // 2)
+            _note_shrink(effective)
 
-    chunks = _split_chunks(messages, max(600, int(effective * 0.55)))
+    chunks = _split_chunks(messages, max(350, int(effective * 0.50)))
+    if len(chunks) <= 1 and len(messages) > 1:
+        mid = len(messages) // 2
+        chunks = [messages[:mid], messages[mid:]]
     if len(chunks) <= 1:
         return await single_pass(effective)
 
     notes: list[str] = []
-    for idx, chunk in enumerate(chunks, 1):
-        val = await ask_with_shrink(
-            llm,
-            lambda note, b, c=chunk, i=idx, n=len(chunks): prompts.chunk_summary_messages(c, i, n, max_tokens=b, note=note),
-            prompts.CHUNK_SCHEMA, "notes", 400, effective,
-        )
+    queue: list[list[dict[str, Any]]] = list(chunks)
+    done_idx = 0
+    while queue:
+        chunk = queue.pop(0)
+        total_est = done_idx + 1 + len(queue)
+        try:
+            val = await ask_with_shrink(
+                llm,
+                lambda note, b, c=chunk, i=done_idx + 1, n=total_est: prompts.chunk_summary_messages(
+                    c, i, n, max_tokens=b, note=note),
+                prompts.CHUNK_SCHEMA, "notes", 400, effective, on_shrink=_note_shrink,
+            )
+        except ProviderError as exc:
+            if is_context_overflow(exc) and len(chunk) > 1:
+                mid = len(chunk) // 2
+                effective = max(prompts.EMERGENCY_MIN_TOKENS, effective // 2)
+                _note_shrink(effective)
+                queue = [chunk[:mid], chunk[mid:], *queue]
+                continue
+            raise
         notes.append(str(val["notes"]).strip())
+        done_idx += 1
 
     merged = await ask_with_shrink(
         llm,
         lambda note, b: prompts.merge_chunk_summaries_messages(notes, previous, target, note, max_tokens=b),
-        prompts.SUMMARY_SCHEMA, "summary", target, effective,
+        prompts.SUMMARY_SCHEMA, "summary", target, effective, on_shrink=_note_shrink,
     )
     text = str(merged["summary"]).strip()
     gist = str(merged.get("gist") or "").strip() or prompts.default_gist(text)

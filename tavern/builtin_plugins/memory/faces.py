@@ -228,9 +228,10 @@ def plan(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed,
             "exclude": main_stems | frozenset(name_stems(user)), "lo": p.lo}
 
 
-async def ask(llm: Any, request: dict[str, Any], *, budget: int = prompts.MAX_INPUT_TOKENS) -> list[dict[str, Any]]:
-    current = max(prompts.MIN_INPUT_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
-    shrink_left = 3
+async def ask(llm: Any, request: dict[str, Any], *, budget: int = prompts.MAX_INPUT_TOKENS,
+              on_shrink: Callable[[int], None] | None = None) -> list[dict[str, Any]]:
+    current = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
+    shrink_left = 5
     note = ""
     attempt = 0
     while attempt < 2:
@@ -239,9 +240,11 @@ async def ask(llm: Any, request: dict[str, Any], *, budget: int = prompts.MAX_IN
         try:
             value = await llm.generate_json(messages, schema=prompts.FACE_SCHEMA)
         except ProviderError as exc:
-            if is_context_overflow(exc) and shrink_left > 0 and current > prompts.MIN_INPUT_TOKENS:
-                current = max(prompts.MIN_INPUT_TOKENS, current // 2)
+            if is_context_overflow(exc) and shrink_left > 0 and current > prompts.EMERGENCY_MIN_TOKENS:
+                current = max(prompts.EMERGENCY_MIN_TOKENS, current // 2)
                 shrink_left -= 1
+                if on_shrink is not None:
+                    on_shrink(current)
                 continue
             raise
         items = [i for i in value.get("faces") or [] if isinstance(i, dict)]
@@ -331,34 +334,75 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
     if chosen is None:
         return "idle", wait, ""
     budget = clients.input_budget("faces")
-    request = plan(api, chat_id, path, chosen, main_stems(), max_tokens=budget)
-    if not request["messages"]:
+    full_req = plan(api, chat_id, path, chosen, main_stems(), max_tokens=budget)
+    if not full_req["messages"]:
         store.put_face_run(db, chat_id, chosen.row["id"], "done")
         return "done", None, ""
     live = [p for p in rows if p.row["state"] != "deleted"]
     job.progress(sum(1 for p in live if (runs.get(p.row["id"]) or {}).get("state") == "done"), len(live), "лица")
+    user = cast.user_name(api.ctx, chat_id)
+    active_budget = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
+
+    def _note(new_b: int) -> None:
+        nonlocal active_budget
+        active_budget = min(active_budget, new_b)
+        if hasattr(clients, "note_budget"):
+            clients.note_budget("faces", new_b)
+
     try:
         client = clients.get("faces")
-        try:
-            items = await job.step(lambda: ask(client, request, budget=budget))
-        except TypeError:  # tests monkeypatching `faces.ask` with v1 2-arg signature
-            items = await job.step(lambda: ask(client, request))
+        queue = summaries._split_chunks(full_req["messages"], max(450, int(active_budget * 0.45)))
+        while queue:
+            chunk = queue.pop(0)
+            known = known_here(db, chat_id)
+            stems = word_stems("\n".join(m.get("content") or "" for m in chunk))
+            named = [f for f in known if mentioned(names_of(f), stems)]
+            offered = [{"code": f"F{i}", "id": f["id"], "name": f["name"], "aliases": f["aliases"], "card": f["card"],
+                        "locked": f["locked"]} for i, f in enumerate([f for f in named if not f["deleted"]][:MAX_KNOWN], 1)]
+            req = {**full_req, "messages": chunk,
+                   "lines": prompts.thread_lines(chunk, user, max_tokens=active_budget),
+                   "known": known, "named": named, "offered": offered}
+            try:
+                async def _run_chunk(r: dict[str, Any] = req, b: int = active_budget) -> list[dict[str, Any]]:
+                    try:
+                        return await ask(client, r, budget=b, on_shrink=_note)
+                    except TypeError:
+                        try:
+                            return await ask(client, r, budget=b)
+                        except TypeError:
+                            return await ask(client, r)
+
+                items = await job.step(_run_chunk)
+            except ProviderError as exc:
+                if is_context_overflow(exc) and len(chunk) > 1:
+                    mid = len(chunk) // 2
+                    active_budget = max(prompts.EMERGENCY_MIN_TOKENS, active_budget // 2)
+                    _note(active_budget)
+                    queue = [chunk[:mid], chunk[mid:], *queue]
+                    continue
+                raise
+            req["known"] = known_here(db, chat_id)
+            req["named"] = [f for f in req["known"] if f["id"] in {x["id"] for x in req["named"]}]
+            apply(db, chat_id, path, req, items)
     except PluginRefused as exc:
         return "blocked", None, exc.message
     except ProviderError as exc:
         if exc.upstream_status == 429:
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", None, ""
-        return _failed(db, chat_id, chosen, exc, runs)
+        res = _failed(db, chat_id, chosen, exc, runs)
+        api.notify("faces", chat_id=chat_id)
+        return res
     except AppError as exc:
         if exc.code == "no_connection":
             return "blocked", None, "нет подключения к модели для лиц"
-        return _failed(db, chat_id, chosen, exc, runs)
+        res = _failed(db, chat_id, chosen, exc, runs)
+        api.notify("faces", chat_id=chat_id)
+        return res
     except StructuredOutputError as exc:
-        return _failed(db, chat_id, chosen, exc, runs)
-    request["known"] = known_here(db, chat_id)
-    request["named"] = [f for f in request["known"] if f["id"] in {x["id"] for x in request["named"]}]
-    apply(db, chat_id, path, request, items)
+        res = _failed(db, chat_id, chosen, exc, runs)
+        api.notify("faces", chat_id=chat_id)
+        return res
     store.put_face_run(db, chat_id, chosen.row["id"], "done")
     api.notify("faces", chat_id=chat_id)
     return "done", None, ""
@@ -383,6 +427,8 @@ def view(api: Any, chat_id: str, storage: Any, payload: dict[str, Any] | None = 
     links = {link["face_id"]: link for link in store.face_links(db, chat_id=chat_id)}
     counts = {r["face_id"]: int(r["n"]) for r in db.fetchall(
         f"SELECT face_id, COUNT(*) AS n FROM {store.FACE_CHATS} GROUP BY face_id")}
+    ver_counts = {r["face_id"]: int(r["n"]) for r in db.fetchall(
+        f"SELECT face_id, COUNT(*) AS n FROM {store.FACE_VERSIONS} GROUP BY face_id")}
     path = ctx.chats.active_path(chat_id)
     number = {m["id"]: int(m["depth"]) + 1 for m in path}
     rows = store.face_rows(db)
@@ -404,7 +450,8 @@ def view(api: Any, chat_id: str, storage: Any, payload: dict[str, Any] | None = 
                     "linked": link is not None,
                     "in_use": bool(link["in_use"]) if link is not None else f["favourite"],
                     "chats": counts.get(f["id"], 0),
-                    "first_no": number.get((link or {}).get("first_message_id") or "")})
+                    "first_no": number.get((link or {}).get("first_message_id") or ""),
+                    "versions_count": ver_counts.get(f["id"], 0)})
     out.sort(key=lambda x: (not x["linked"], not x["favourite"], x["deleted"], x["name"].casefold()))
     live = [p for p in chapters.placed(store.chapter_rows(db, chat_id), path) if p.row["state"] != "deleted"]
     runs = store.face_runs(db, chat_id)
