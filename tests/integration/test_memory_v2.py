@@ -37,7 +37,7 @@ async def test_200k_window_with_heavy_lorebooks_keeps_full_history(client, ctx, 
 
 async def test_always_on_index_active_recall_and_last_inject_diagnostics(client, ctx, fake_llm):
     setup, chat_id, ids = await chapter_chat(client, ctx, fake_llm, 20, {12: "*** Глава"}, run=False, window=150_000)
-    await models_on(client, summaries=True, recall=True)
+    await models_on(client, summaries=True, recall=True, recall_mode="always")
     # Summary creation during idle
     fake_llm.queue(json.dumps({
         "title": "Сделка у пристани",
@@ -60,7 +60,8 @@ async def test_always_on_index_active_recall_and_last_inject_diagnostics(client,
     chat_req_text = json.dumps(fake_llm.requests[-1]["messages"], ensure_ascii=False)
     assert "[Оглавление истории" in chat_req_text
     assert "4791" in chat_req_text
-    assert "[Углубление в память: Глава 1" in chat_req_text
+    assert "[СПРАВКА ПАМЯТИ" in chat_req_text
+    assert "Глава 1, точные сообщения №3–№5" in chat_req_text
 
     st = await state_of(client, chat_id)
     diag = st["last_inject"]
@@ -70,7 +71,7 @@ async def test_always_on_index_active_recall_and_last_inject_diagnostics(client,
     assert diag["history_total"] >= 20 and diag["history_sent"] >= 20
     sources = [m["source"] for m in diag["memory_entries"]]
     assert "plugin:memory:index" in sources
-    assert any(s.startswith("plugin:memory:recall:msgs:") for s in sources)
+    assert any(s.startswith("plugin:memory:recall:") for s in sources)
 
     # Recall failure never blocks chat generation
     fake_llm.fail_next(500, "recall down")
@@ -293,7 +294,7 @@ async def test_saved_chunks_and_3level_autonomous_recall_drilldown(client, ctx, 
 
     _, chat_id, ids = await chapter_chat(client, ctx, fake_llm, 18, {12: "*** Глава 2"}, run=True)
     ctx.chats.set_content(ids[5], "Тайный пароль от двери подвала: семь белых лилий.")
-    await models_on(client, summaries=True, recall=True)
+    await models_on(client, summaries=True, recall=True, recall_mode="smart")
 
     # Save 2 chunks for Chapter 1 directly via store (same shape summaries.summarize produces)
     v0 = await view(client, chat_id)
@@ -330,6 +331,29 @@ async def test_saved_chunks_and_3level_autonomous_recall_drilldown(client, ctx, 
     assert any("read_chapter" in t for t in trace)
     assert any("read_chunks" in t for t in trace)
     assert any("read_messages" in t for t in trace)
+    # Recalled block lands at depth=1 (right before the latest user message, KV-cache safe)
+    sent_msgs = fake_llm.requests[-1]["messages"]
+    assert "СПРАВКА ПАМЯТИ" in sent_msgs[-2]["content"]
+    assert "Какой был пароль от подвала?" in sent_msgs[-1]["content"]
+
+    # Smart filter skips LLM recall on plain scene continuation without memory cues (0 recall calls)
+    before_reqs = len(fake_llm.requests)
+    fake_llm.queue("Она молча кивнула и налила чай.")
+    r2 = await client.post(f"/api/chats/{chat_id}/send", json={"text": "Она улыбнулась и села рядом."})
+    assert r2.status_code == 202, r2.text
+    await asyncio.wait([ctx.runs.get(r2.json()["run_id"]).task], timeout=10)
+    assert len(fake_llm.requests) == before_reqs + 1  # only the main reply, 0 recall calls (reused cache or skipped)
+
+    # Dry-run `recall_test` with `search_memory` + `brief` does not add any chat messages
+    msg_count_before = len(ctx.chats.active_path(chat_id))
+    fake_llm.queue(json.dumps({"done": False, "calls": [{"tool": "search_memory", "query": "подвал"}]}))
+    fake_llm.queue(json.dumps({"done": True, "brief": "• Пароль от подвала — семь белых лилий (№6).", "chapters": [], "faces": [], "threads": []}))
+    tested = await view(client, chat_id, "recall_test", query="Что там было про подвал?")
+    assert tested["triggered"] is True
+    assert any("search_memory" in t for t in tested["trace"])
+    assert "семь белых лилий" in tested["brief"]
+    assert len(ctx.chats.active_path(chat_id)) == msg_count_before
+
 
 
 

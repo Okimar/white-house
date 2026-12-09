@@ -535,10 +535,12 @@ RECALL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "done": {"type": "boolean"},
+        "brief": {"type": "string"},
         "calls": {"type": "array", "items": {
             "type": "object",
             "properties": {
                 "tool": {"type": "string"},
+                "query": {"type": "string"},
                 "chapter": {"type": "string"},
                 "chunks": {"type": "array", "items": _NUMBER},
                 "from_no": _NUMBER,
@@ -565,29 +567,35 @@ RECALL_SCHEMA: dict[str, Any] = {
 
 
 def recall_messages(recent: list[str], chapter_index: list[str], face_list: list[str],
-                    thread_list: list[str], *, max_tokens: int = MAX_INPUT_TOKENS) -> list[ChatMessage]:
-    """Prompt for the autonomous 3-level memory retriever (Глава -> Чанки -> Исходные сообщения)."""
+                    thread_list: list[str], *, speaker: str = "", local_hints: list[str] | None = None,
+                    max_tokens: int = MAX_INPUT_TOKENS) -> list[ChatMessage]:
+    """Prompt for the autonomous 3-level memory navigator (search_memory / read_chapter / read_chunks / read_messages)."""
     system = "\n".join([
         "You are the autonomous memory navigator for a roleplay chat. YOU decide what past information is needed "
         "for the next reply and HOW DEEPLY to inspect it (3 levels: Chapter summary -> Chapter chunks -> Verbatim messages).",
         "Available tools (put in `calls` with `done: false` to inspect before deciding):",
-        "1. `read_chapter`: {\"tool\": \"read_chapter\", \"chapter\": \"C1\"} — reads the chapter's merged summary AND lists its saved chunks (#1, #2...) with their message number ranges.",
-        "2. `read_chunks`: {\"tool\": \"read_chunks\", \"chapter\": \"C1\", \"chunks\": [1, 2]} — reads the full text of those chunks AND gives exact message links (№from–№to) for each chunk.",
-        "3. `read_messages`: {\"tool\": \"read_messages\", \"from_no\": 7, \"to_no\": 12} — reads the EXACT verbatim dialogue messages from that range.",
+        "1. `search_memory`: {\"tool\": \"search_memory\", \"query\": \"...\"} — instant local search across allowed chapters, chunks, and messages.",
+        "2. `read_chapter`: {\"tool\": \"read_chapter\", \"chapter\": \"C1\"} — reads the chapter's merged summary AND lists its saved chunks (#1, #2...) with their message number ranges.",
+        "3. `read_chunks`: {\"tool\": \"read_chunks\", \"chapter\": \"C1\", \"chunks\": [1, 2]} — reads the full text of those chunks AND gives exact message links (№from–№to) for each chunk.",
+        "4. `read_messages`: {\"tool\": \"read_messages\", \"from_no\": 7, \"to_no\": 12} — reads the EXACT verbatim dialogue messages from that range.",
         "Workflow:",
         "- If nothing from the past is needed, finish immediately: {\"done\": true, \"chapters\": [], \"faces\": [], \"threads\": []}.",
-        "- If a chapter looks relevant, call `read_chapter`. If its merged summary is enough, finish with `done: true` and `chapters: [{\"id\": \"C1\", \"mode\": \"summary\"}]`.",
-        "- If the merged summary lacks detail, call `read_chunks` for the relevant chunks. If chunk text is enough, finish with `chapters: [{\"id\": \"C1\", \"mode\": \"chunks\", \"chunks\": [2]}]`.",
-        "- If exact wording, quotes, numbers, or subtle details matter, follow the chunk's message link with `read_messages` and finish with `chapters: [{\"id\": \"C1\", \"mode\": \"messages\", \"from_no\": 7, \"to_no\": 12}]`.",
+        "- Prefer returning a tight factual `brief` (2-6 bullet facts with №N citations in the chat's language) when facts are enough without dumping raw text.",
+        "- Use `chapters` with `mode: \"chunks\"` or `mode: \"messages\"` when exact wording, quotes, passwords, or dialogue details matter.",
         "Pick at most 3 chapters, 4 faces (F1...), and 6 threads (T1...). Answer strictly as JSON.",
     ])
     cap = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
-    parts = ["Latest messages:\n" + "\n".join(recent)]
+    parts: list[str] = []
+    if speaker:
+        parts.append(f"Responding character: {speaker}")
+    parts.append("Latest messages:\n" + "\n".join(recent))
+    if local_hints:
+        parts.append("Top local pre-search candidates:\n" + "\n".join(local_hints))
     if chapter_index:
         parts.append("Chapters index:\n" + "\n".join(chapter_index))
     if face_list:
         parts.append("Side characters (faces):\n" + "\n".join(face_list))
     if thread_list:
         parts.append("Active commitments / threads:\n" + "\n".join(thread_list))
-    user_text = shorten("\n\n".join(parts), max(200, cap - estimate_tokens(system) - 220))
+    user_text = shorten("\n\n".join(parts), max(240, cap - estimate_tokens(system) - 220))
     return [ChatMessage("system", system), ChatMessage("user", user_text)]

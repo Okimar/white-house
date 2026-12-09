@@ -97,4 +97,5 @@ ACTIONS: dict[str, tuple[str, bool, str]] = {
     "logs": ("{chat_id?, all?, level?, limit?} -> recent Memory++ diagnostic log entries and live activity", True, ""),
     "logs_export": ("{chat_id?, all?, limit?} -> full plain-text diagnostic report ready to share", True, ""),
     "logs_clear": ("{chat_id?, all?} -> clear Memory++ diagnostic logs", False, ""),
+    "recall_test": ("{chat_id, query} -> dry-run memory recall for a test question without sending to chat", True, ""),
 }

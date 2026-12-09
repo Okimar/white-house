@@ -169,7 +169,18 @@ async def contribute(api: Any, cache: store.VectorCache, job: Any, pending: dict
                 continue
             active_threads.append((row, state))
 
-    recalled = await recall.active_recall(api, job, history, allowed_placed, sums, active_faces, active_threads, scan)
+    speaker_id, _ = _speaker(prompt)
+    primary_m = next((m for m in prompt.members if m.primary), None)
+    speaker_name = prompt.user_name if getattr(prompt, "impersonate", False) else (primary_m.name if primary_m else "")
+    gen_kind = getattr(prompt, "generation_kind", "normal") or "normal"
+    if gen_kind == "continue":
+        recalled = {"extras": [], "chapter_ids": set(), "face_ids": set(), "thread_ids": set(),
+                    "used": False, "error": "", "trace": [], "reason": "skipped:continue"}
+    else:
+        recalled = await recall.active_recall(
+            api, job, history, allowed_placed, sums, active_faces, active_threads, scan,
+            cache=cache, speaker_id=speaker_id, speaker_name=speaker_name,
+        )
     for extra in recalled["extras"]:
         prompt.extras.append(extra)
     # When active_recall is off (`recall=False`), fall back to ranking chapters by vector/keywords even in legacy callers.
@@ -213,6 +224,7 @@ async def contribute(api: Any, cache: store.VectorCache, job: Any, pending: dict
             "recall_used": recalled["used"],
             "recall_error": recalled["error"],
             "recall_trace": recalled.get("trace") or [],
+            "recall_reason": recalled.get("reason") or "",
             "history_total": sum(1 for m in history if not m.get("exclude_from_prompt")),
             "max_context_tokens": int(job.max_context_tokens or 0),
         }
@@ -253,6 +265,7 @@ def record_hits(api: Any, job: Any, pending: dict[str, Any]) -> None:
         "recall_used": bool(found.get("recall_used")),
         "recall_error": str(found.get("recall_error") or ""),
         "recall_trace": list(found.get("recall_trace") or []),
+        "recall_reason": str(found.get("recall_reason") or ""),
         "extras_dropped": extras_dropped,
     })
 

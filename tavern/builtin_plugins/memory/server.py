@@ -280,6 +280,7 @@ def setup(api: Any) -> None:
             chapters.refresh(db, chat_id, path)
             me = cast.me(api.ctx, chat_id)
             op(chat_id, path, payload, api.storage(chat_id), me["character_id"] if me else "")
+            recall.invalidate(chat_id)
             api.notify("chapters", chat_id=chat_id)
             return view(payload)
         return run
@@ -337,6 +338,7 @@ def setup(api: Any) -> None:
         chat_id = on_chat(payload)
         cid = _text(payload, "chapter_id")
         actions.ask_resummarize(db, chat_id, api.ctx.chats.active_path(chat_id), cid, api.storage(chat_id))
+        recall.invalidate(chat_id)
         diaglog.info(api, "action", "resummarize", "Запрошен повторный пересказ главы", chat_id=chat_id, chapter_id=cid)
         wake(chat_id, delay=0.1)
         api.notify("chapters", chat_id=chat_id)
@@ -347,6 +349,7 @@ def setup(api: Any) -> None:
         path = api.ctx.chats.active_path(chat_id)
         chapters.refresh(db, chat_id, path)
         count = actions.ask_resummarize_all(db, chat_id, path, api.storage(chat_id))
+        recall.invalidate(chat_id)
         diaglog.info(api, "action", "resummarize_all", f"Запрошен пересказ всех глав ({count})",
                      chat_id=chat_id, queued=count)
         wake(chat_id, delay=0.1)
@@ -567,6 +570,7 @@ def setup(api: Any) -> None:
         if timer is not None:
             timer.cancel()
         api.ctx.jobs.cancel(api.id, f"chat:{chat_id}")
+        recall.invalidate(chat_id)
         diaglog.clear_activity(api, chat_id)
         diaglog.info(api, "action", "stop",
                      f"Остановлено пользователем (сброшено из очереди: {cleared_force})",
@@ -601,6 +605,10 @@ def setup(api: Any) -> None:
         cleared = diaglog.clear(api, chat_id=chat_id, all_chats=all_chats)
         return {"cleared": cleared}
 
+    async def recall_test(payload: dict[str, Any]) -> dict[str, Any]:
+        chat_id = on_chat(payload)
+        return await recall.test_query(api, cache, chat_id, _text(payload, "query"))
+
     reg("bulk_estimate", bulk_estimate)
     reg("bulk_start", bulk_start)
     reg("bulk_stop", bulk_stop)
@@ -608,6 +616,7 @@ def setup(api: Any) -> None:
     reg("logs", logs_view)
     reg("logs_export", logs_export)
     reg("logs_clear", logs_clear)
+    reg("recall_test", recall_test)
 
     def resume() -> None:
         timers.pop("resume", None)

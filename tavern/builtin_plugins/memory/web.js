@@ -270,6 +270,20 @@ export default function setup(t) {
     const [busy, setBusy] = useState(false);
     const [all, setAll] = useState(false);
     const [level, setLevel] = useState("");
+    const [testQ, setTestQ] = useState("");
+    const [testRes, setTestRes] = useState(null);
+
+    const runRecallTest = async () => {
+      if (!testQ.trim()) return;
+      setBusy(true);
+      try {
+        setTestRes(await t.call("recall_test", { chat_id: chatId, query: testQ.trim() }));
+      } catch (e) {
+        ui.toast(e.message, "error");
+      } finally {
+        setBusy(false);
+      }
+    };
 
     const load = async () => {
       try {
@@ -326,6 +340,26 @@ export default function setup(t) {
     if (!data) return html`<p class="muted" role=${error ? "alert" : "status"}>${error || "Загрузка логов…"}</p>`;
     return html`<div class="memory-chapters" data-slot="memory-logs">
       <${LiveActivityBanner} ui=${ui} activity=${activity || data.activity} job=${job} />
+      <details class="memory-diag" data-slot="memory-recall-test">
+        <summary>Проверить вспоминание (тест без отправки в чат)</summary>
+        <div class="memory-diag-body">
+          <div class="memory-field">
+            <input value=${testQ} placeholder="Например: на каких условиях заключили сделку?"
+              aria-label="Тестовый вопрос для памяти" onInput=${(e) => setTestQ(e.target.value)} />
+            <button type="button" disabled=${busy || !testQ.trim()} onClick=${runRecallTest}>Проверить</button>
+          </div>
+          ${testRes && html`<div class="memory-sheet">
+            <p class="muted">Умный фильтр: <strong>${testRes.triggered ? "сработал" : "не сработал"}</strong> (${testRes.reason || "—"})${testRes.error ? " · ошибка: " + testRes.error : ""}.</p>
+            ${testRes.trace && testRes.trace.length > 0 && html`<p class="muted">Инструменты: ${testRes.trace.join(" → ")}</p>`}
+            ${testRes.extras && testRes.extras.length > 0
+              ? testRes.extras.map((ex, i) => html`<div key=${i}>
+                  <p class="muted"><strong>${ex.label}</strong> · глубина ${ex.depth} · ~${ex.tokens} т.</p>
+                  <p class="memory-preview">${ex.text}</p>
+                </div>`)
+              : html`<p class="muted">Модель решила, что для этого вопроса справка из прошлого не нужна.</p>`}
+          </div>`}
+        </div>
+      </details>
       <div class="memory-toolbar">
         <button type="button" disabled=${busy} onClick=${copyReport}>Копировать лог</button>
         <button type="button" disabled=${busy} onClick=${downloadReport}>Скачать .log</button>

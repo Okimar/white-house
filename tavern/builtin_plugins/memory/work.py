@@ -47,6 +47,16 @@ def summary_items(db: Any, chat_id: str, path: list[dict[str, Any]]) -> list[tup
             for p in rows if p.row["state"] != "deleted" and p.row["id"] in sums]
 
 
+def chunk_items(db: Any, chat_id: str, path: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
+    """Saved per-chapter summary chunks as (vector id «k:<chunk id>», text, hash) for semantic chunk pre-search."""
+    live_ids = {p.row["id"] for p in chapters.placed(store.chapter_rows(db, chat_id), path) if p.row["state"] != "deleted"}
+    if not live_ids:
+        return []
+    return [("k:" + ch["id"], ch["text"], pieces.text_hash(ch["text"]))
+            for ch in store.chapter_chunks(db, chat_id)
+            if ch["chapter_id"] in live_ids and ch["text"].strip()]
+
+
 def todo_list(db: Any, chat_id: str, path: list[dict[str, Any]], model: str,
               extra: list[tuple[str, str, str]] | None = None) -> tuple[list[tuple[str, str, str]], int]:
     """(items needing a vector as (id, text, hash), total vectorizable items on the active branch)."""
@@ -209,6 +219,8 @@ class Clients:
         self._made: dict[tuple[str, str], Any] = {}
 
     def which(self, role: str) -> tuple[str, str]:
+        if role == "recall" and str(self.api.settings.get("recall_model_source") or "chat") == "chat":
+            return "", ""
         return resolve_model_target(self.api, self.chat_id)
 
     def input_budget(self, role: str) -> int:
@@ -524,8 +536,12 @@ async def run(api: Any, chat_id: str, job: Any, cache: store.VectorCache | None 
             model = api.vectors_model()
             total, todo = 0, []
             if model and not embed_failed:
-                todo, total = todo_list(ctx.db, chat_id, path, model,
-                                        threads.vector_items(api, chat_id, path) + faces.vector_items(api, chat_id))
+                todo, total = todo_list(
+                    ctx.db, chat_id, path, model,
+                    chunk_items(ctx.db, chat_id, path)
+                    + threads.vector_items(api, chat_id, path)
+                    + faces.vector_items(api, chat_id),
+                )
             if todo:
                 batch = embeddings.batches(todo)[0]
                 texts = [text for _, text, _ in batch]
