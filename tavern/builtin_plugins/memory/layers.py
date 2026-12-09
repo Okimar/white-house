@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import re
 from typing import Any
 
 from tavern.core import retrieval
@@ -189,67 +190,136 @@ def chapter_entries(ctx: Any, chat_id: str, text: str, old: dict[str, dict[str, 
     return [block for _, block in found[:MAX_ENTRIES]]
 
 
+MAX_PEOPLE_PER_CALL = 2
+MAX_ENTRIES_PER_CALL = 4
+_GARBAGE_RE = re.compile(
+    r"(?:без\s+изменений|не\s+изменил\w*|нет\s+изменений|изменений\s+нет|ничего\s+не\s+изменилось|"
+    r"остаётся\s+прежн\w*|unchanged|no\s+(?:significant\s+)?changes?|\(none\)|пусто)",
+    re.IGNORECASE,
+)
+
+
+def _is_garbage_layer(text: str, old: str = "") -> bool:
+    """Reject placeholder / truncated-artifact / tiny garbage layers so old valid state is never overwritten."""
+    clean = " ".join((text or "").split()).strip()
+    if len(clean) < 15:
+        return True
+    if "[...]" in clean:
+        return True
+    if len(clean) < 160 and _GARBAGE_RE.search(clean):
+        return True
+    return False
+
+
+def _name_hits(name: str, text: str) -> int:
+    """Count exact case-insensitive word-boundary mentions of `name` (or its main token >= 4 chars) in `text`."""
+    if not name or not text:
+        return 0
+    clean = name.strip()
+    if not clean:
+        return 0
+    hits = len(re.findall(r"(?<!\w)" + re.escape(clean) + r"(?!\w)", text, re.IGNORECASE))
+    if hits:
+        return hits
+    parts = [w for w in re.split(r"\s+", clean) if len(w) >= 4]
+    if parts:
+        return len(re.findall(r"(?<!\w)" + re.escape(parts[0]) + r"(?!\w)", text, re.IGNORECASE))
+    return 0
+
+
 def plan(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed,
          sums: dict[str, dict[str, Any]]) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-    """(scene, people, entries) of one chapter's request. Includes all active + mentioned members."""
+    """(scene, people, entries) of one chapter's request. Reads ONLY layers anchored strictly BEFORE chapter `p`."""
     from . import faces as side_faces
 
     ctx = api.ctx
     db = ctx.db
     settings = api.settings
     path_ids = {m["id"] for m in path}
+    before_ids = {m["id"] for m in path[:p.lo]}
     scene = scene_text(path, p, sums)
     chapter_body = "\n".join(m.get("content") or "" for m in chapters.eligible_in(path, p.lo, p.hi))
-    chapter_stems = side_faces.word_stems(scene + "\n" + chapter_body)
     people: list[dict[str, Any]] = []
     if development_on(settings):
         flags = store.member_flags(db, chat_id)
-        layers = store.anchored_for_path(db, chat_id, DEV, path_ids)
+        prev_layers = store.anchored_for_path(db, chat_id, DEV, before_ids)
+        curr_layers = store.anchored_for_path(db, chat_id, DEV, path_ids)
         persona = persona_target(ctx, chat_id)
         candidate_targets: list[str] = []
         for target in p.row["participants"]:
             t_id = persona if target == "user" else target
             if t_id not in candidate_targets:
                 candidate_targets.append(t_id)
-        # Also include any chat member whose name appears in the chapter even if they did not author a message
+        # Include any chat member explicitly named in the summary or mentioned >= 2 times in the chapter body
         for member in ctx.members.list(chat_id):
             cid = member["character_id"]
-            if cid not in candidate_targets and side_faces.mentioned([member["name"]], chapter_stems):
+            if cid not in candidate_targets and (
+                _name_hits(member["name"], scene) >= 1 or _name_hits(member["name"], chapter_body) >= 2
+            ):
                 candidate_targets.append(cid)
-        if persona not in candidate_targets:
+        user_name = cast.user_name(ctx, chat_id)
+        if persona not in candidate_targets and (
+            _name_hits(user_name, scene) >= 1 or _name_hits(user_name, chapter_body) >= 2
+        ):
             candidate_targets.append(persona)
         for target in candidate_targets:
-            if flags.get(target, {}).get("no_layer") or (layers.get(target) or {}).get("locked"):
+            if flags.get(target, {}).get("no_layer") or (curr_layers.get(target) or {}).get("locked"):
                 continue
             if target == "user":
-                name, card = cast.user_name(ctx, chat_id), ""
+                name, card = user_name, ""
             else:
                 name, card = _card(ctx, target)
             if not name or any(x["target"] == target for x in people):
                 continue
             people.append({"code": f"C{len(people) + 1}", "target": target, "name": name, "card": card,
-                           "old": (layers.get(target) or {}).get("text", "")})
+                           "old": (prev_layers.get(target) or {}).get("text", "")})
         for face in side_faces.named_in(ctx, chat_id, chapter_body):
             who = side_faces.target(face["id"])
-            if flags.get(who, {}).get("no_layer") or (layers.get(who) or {}).get("locked"):
+            if flags.get(who, {}).get("no_layer") or (curr_layers.get(who) or {}).get("locked"):
                 continue
             people.append({"code": f"C{len(people) + 1}", "target": who, "name": face["name"], "card": face["card"],
-                           "old": (layers.get(who) or {}).get("text", "")})
+                           "old": (prev_layers.get(who) or {}).get("text", "")})
     entries: list[dict[str, Any]] = []
     if lines_on(settings):
-        old = store.anchored_for_path(db, chat_id, NOW, path_ids)
+        prev_now = store.anchored_for_path(db, chat_id, NOW, before_ids)
+        curr_now = store.anchored_for_path(db, chat_id, NOW, path_ids)
         source = scene + "\n" + chapter_body
-        for i, block in enumerate(chapter_entries(ctx, chat_id, source, old), 1):
+        for i, block in enumerate(chapter_entries(ctx, chat_id, source, curr_now), 1):
             entries.append({"code": f"E{i}", "block_id": block["id"], "title": block.get("title") or "",
-                            "text": block.get("content") or "", "old": (old.get(block["id"]) or {}).get("text", "")})
+                            "text": block.get("content") or "", "old": (prev_now.get(block["id"]) or {}).get("text", "")})
     return scene, people, entries
 
 
 async def make(llm: Any, scene: str, people: list[dict[str, Any]], entries: list[dict[str, Any]],
                target: int, *, budget: int = prompts.MAX_INPUT_TOKENS,
-               on_shrink: Any = None) -> tuple[dict[str, str], dict[str, str]]:
-    """The request with adaptive shrink-on-overflow, batch splitting, and self-compression of long layers."""
+               on_shrink: Any = None, on_progress: Any = None) -> tuple[dict[str, str], dict[str, str]]:
+    """Batched (<= 2 chars/call) development update with anti-garbage filtering and self-compression."""
     from tavern.core.llm import is_context_overflow
+
+    # Batch into <= MAX_PEOPLE_PER_CALL so JSON responses never truncate mid-string on small models
+    if len(people) > MAX_PEOPLE_PER_CALL or len(entries) > MAX_ENTRIES_PER_CALL:
+        merged_layers: dict[str, str] = {}
+        merged_lines: dict[str, str] = {}
+        p_batches = [people[i:i + MAX_PEOPLE_PER_CALL] for i in range(0, len(people), MAX_PEOPLE_PER_CALL)] or [[]]
+        e_batches = [entries[i:i + MAX_ENTRIES_PER_CALL] for i in range(0, len(entries), MAX_ENTRIES_PER_CALL)]
+        total_b = len(p_batches) + (len(e_batches) if entries and people else max(0, len(e_batches) - 1))
+        done_b = 0
+        for pb in p_batches:
+            done_b += 1
+            if on_progress is not None and pb:
+                names_str = ", ".join(x["name"] for x in pb)
+                on_progress(f"персонажи: {names_str} ({done_b}/{total_b})")
+            eb = e_batches.pop(0) if (e_batches and not people) else []
+            l_part, n_part = await make(llm, scene, pb, eb, target, budget=budget, on_shrink=on_shrink)
+            merged_layers.update(l_part)
+            merged_lines.update(n_part)
+        for eb in e_batches:
+            done_b += 1
+            if on_progress is not None:
+                on_progress(f"лорбук «Сейчас:» ({done_b}/{total_b})")
+            _, n_part = await make(llm, scene, [], eb, target, budget=budget, on_shrink=on_shrink)
+            merged_lines.update(n_part)
+        return merged_layers, merged_lines
 
     current_budget = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
     note = ""
@@ -270,8 +340,8 @@ async def make(llm: Any, scene: str, people: list[dict[str, Any]], entries: list
                     on_shrink(current_budget)
                 continue
             if is_context_overflow(exc) and (len(people) > 1 or (people and entries) or len(entries) > 1):
-                merged_layers: dict[str, str] = {}
-                merged_lines: dict[str, str] = {}
+                merged_layers = {}
+                merged_lines = {}
                 if len(people) > 1:
                     mid = len(people) // 2
                     l1, n1 = await make(llm, scene, people[:mid], entries, target, budget=current_budget, on_shrink=on_shrink)
@@ -304,7 +374,7 @@ async def make(llm: Any, scene: str, people: list[dict[str, Any]], entries: list
     out_layers: dict[str, str] = {}
     for person in people:
         text = layers_map.get(person["code"], "").strip()
-        if not text:
+        if not text or _is_garbage_layer(text, person["old"]):
             continue
         if estimate_tokens(text) > target * COMPRESS_OVER:
             try:
@@ -313,7 +383,7 @@ async def make(llm: Any, scene: str, people: list[dict[str, Any]], entries: list
                     schema=prompts.COMPRESS_SCHEMA,
                 )
                 shorter = str(value.get("text") or "").strip()
-                if shorter and not prompts.wrong_language(shorter, source):
+                if shorter and not prompts.wrong_language(shorter, source) and not _is_garbage_layer(shorter):
                     text = shorter
             except ProviderError:
                 pass
@@ -324,7 +394,7 @@ async def make(llm: Any, scene: str, people: list[dict[str, Any]], entries: list
         line = lines_map.get(entry["code"], "").strip()
         if line.casefold().startswith("сейчас:"):
             line = line[len("сейчас:"):].strip()
-        if line:
+        if line and not _is_garbage_layer(line):
             out_lines[entry["block_id"]] = line[:prompts.NOW_LINE_MAX_CHARS]
     return out_layers, out_lines
 
@@ -361,50 +431,81 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
     if not people and not entries:
         store.put_layer_run(db, chat_id, chosen.row["id"], "done")
         return "done", None, ""
+    from . import diaglog
+
     live = [p for p in rows if p.row["state"] != "deleted"]
-    job.progress(sum(1 for p in live if (runs.get(p.row["id"]) or {}).get("state") == "done"), len(live), "развитие")
+    chap_no = next((i for i, p in enumerate(live, 1) if p.row["id"] == chosen.row["id"]), 0)
+    done_n = sum(1 for p in live if (runs.get(p.row["id"]) or {}).get("state") == "done")
     target = dev_tokens(settings)
     budget = clients.input_budget("development")
+    names_preview = ", ".join(x["name"] for x in people[:3]) + (f" (+{len(people) - 3})" if len(people) > 3 else "")
+    diaglog.set_activity(
+        api, chat_id, stage="layers", chapter_id=chosen.row["id"], chapter_no=chap_no,
+        chapter_title=chosen.row.get("title") or "",
+        detail=f"Глава {chap_no}: {names_preview or 'лорбук'}", budget=budget,
+    )
+    job.progress(done_n, len(live), f"Гл. {chap_no} · развитие")
+    diaglog.info(api, "layers", "start", f"Развитие главы {chap_no}: {names_preview or 'лорбук'}",
+                 chat_id=chat_id, chapter_id=chosen.row["id"], chapter_no=chap_no, people=len(people), entries=len(entries))
+
+    def _on_progress(detail: str) -> None:
+        diaglog.set_activity(api, chat_id, stage="layers", chapter_id=chosen.row["id"], chapter_no=chap_no, detail=detail)
+        job.progress(done_n, len(live), f"Гл. {chap_no} · {detail}")
+
     on_shrink = (lambda b: clients.note_budget("development", b)) if hasattr(clients, "note_budget") else None
     try:
         client = clients.get("development")
         try:
             layers_out, lines_out = await job.step(
-                lambda: make(client, scene, people, entries, target, budget=budget, on_shrink=on_shrink))
+                lambda: make(client, scene, people, entries, target, budget=budget,
+                             on_shrink=on_shrink, on_progress=_on_progress))
         except TypeError:  # tests monkeypatching `layers.make` with older signature
             try:
                 layers_out, lines_out = await job.step(lambda: make(client, scene, people, entries, target, budget=budget))
             except TypeError:
                 layers_out, lines_out = await job.step(lambda: make(client, scene, people, entries, target))
     except PluginRefused as exc:
+        diaglog.warn(api, "layers", "blocked", exc.message, chat_id=chat_id, chapter_no=chap_no)
         return "blocked", None, exc.message
     except ProviderError as exc:
         if exc.upstream_status == 429:
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", None, ""
         res = _failed(db, chat_id, chosen, exc, runs)
+        diaglog.error(api, "layers", "fail", f"Глава {chap_no}: {summaries.failure_text(exc)}",
+                      chat_id=chat_id, chapter_no=chap_no, error=summaries.failure_text(exc))
         api.notify("layers", chat_id=chat_id)
         return res
     except AppError as exc:
         if exc.code == "no_connection":
+            diaglog.warn(api, "layers", "blocked", "нет подключения к модели для развития", chat_id=chat_id)
             return "blocked", None, "нет подключения к модели для развития"
         res = _failed(db, chat_id, chosen, exc, runs)
+        diaglog.error(api, "layers", "fail", f"Глава {chap_no}: {summaries.failure_text(exc)}",
+                      chat_id=chat_id, chapter_no=chap_no, error=summaries.failure_text(exc))
         api.notify("layers", chat_id=chat_id)
         return res
     except StructuredOutputError as exc:
         res = _failed(db, chat_id, chosen, exc, runs)
+        diaglog.error(api, "layers", "fail", f"Глава {chap_no}: {summaries.failure_text(exc)}",
+                      chat_id=chat_id, chapter_no=chap_no, error=summaries.failure_text(exc))
         api.notify("layers", chat_id=chat_id)
         return res
     anchor = chosen.row["last_id"]
     old = {p["target"]: p["old"] for p in people}
+    saved_layers = saved_lines = 0
     for who, text in layers_out.items():
         if text != old.get(who):
             store.put_anchored(db, chat_id, DEV, who, text, anchor, by="auto", made_from=chosen.row["id"])
+            saved_layers += 1
     old_lines = {e["block_id"]: e["old"] for e in entries}
     for block_id, line in lines_out.items():
         if line != old_lines.get(block_id):
             store.put_anchored(db, chat_id, NOW, block_id, line, anchor, by="auto", made_from=chosen.row["id"])
+            saved_lines += 1
     store.put_layer_run(db, chat_id, chosen.row["id"], "done")
+    diaglog.info(api, "layers", "ok", f"Развитие главы {chap_no} готово (слоёв: {saved_layers}, строк: {saved_lines})",
+                 chat_id=chat_id, chapter_no=chap_no, saved_layers=saved_layers, saved_lines=saved_lines)
     api.notify("layers", chat_id=chat_id)
     return "done", None, ""
 
@@ -463,9 +564,15 @@ def view(api: Any, chat_id: str, storage: Any) -> dict[str, Any]:
 
 
 def refresh(api: Any, chat_id: str, payload: dict[str, Any]) -> int:
-    """Reset failed (or all) development runs so the job re-evaluates them immediately."""
+    """Reset failed (or all) development runs. Full rebuild (`all=True`) also clears unlocked auto layers."""
     only_failed = not bool(payload.get("all"))
-    return store.reset_runs(api.ctx.db, store.LAYER_RUNS, chat_id, only_failed=only_failed)
+    db = api.ctx.db
+    if not only_failed:
+        db.execute(
+            f"DELETE FROM {store.TEXTS} WHERE chat_id = ? AND kind IN (?, ?) AND locked = 0 AND made_by = 'auto'",
+            (chat_id, DEV, NOW),
+        )
+    return store.reset_runs(db, store.LAYER_RUNS, chat_id, only_failed=only_failed)
 
 
 def _need(payload: dict[str, Any], key: str) -> str:

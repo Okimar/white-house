@@ -480,6 +480,8 @@ async def plot_step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any
     use = [(summaries.heading(rows, p), s["text"]) for p, s in items if kind == "rebuild" or s["id"] in ids]
     old = plot["text"] if kind == "append" and plot is not None else ""
     budget = clients.input_budget("plot")
+    diaglog.set_activity(api, chat_id, stage="plot", detail=f"сборка «Сюжет до сих пор» ({len(use)} глав)", budget=budget)
+    job.progress(0, 0, "сюжет")
     try:
         client = clients.get("plot")
         text = await job.step(lambda: summaries.build_plot(client, old, use, budget=budget))

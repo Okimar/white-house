@@ -269,41 +269,49 @@ def layer_messages(scene: str, people: list[dict[str, str]], entries: list[dict[
     """The request of the development step for one closed chapter, strictly bounded within `max_tokens`."""
     budget = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
     hint = language_hint(scene)
-    parts = ["You keep the memory of a long roleplay chat."]
+    parts = ["You keep the memory of a long roleplay chat. Maintain concise, strictly factual character-state profiles."]
     if people:
         parts.append(
-            f"For each character listed, write their layer «how this character is NOW»: relationships with the others, "
-            f"what has happened to them, new traits and habits, changes of state (wounds, possessions, position, "
-            f"goals). The character card stays as it is written; the layer holds only what changed since the card or "
-            f"is new, and where it contradicts the card, the layer is the truth now. Merge the old layer with this "
-            f"scene: keep what still holds, drop what is no longer true or no longer matters, compress older details "
-            f"more than new ones. Each layer at most {target_tokens} tokens. A character the scene did not change "
-            f"keeps the old layer word for word.")
+            f"For each character listed, decide if this scene caused a REAL, LASTING change for them. "
+            f"ONLY include characters who actually changed in `layers` — OMIT unchanged characters completely "
+            f"(an empty list `[]` is completely fine!).\n"
+            f"For each changed character, update their profile of how this character is NOW (at most {target_tokens} tokens, present tense; where it differs from the card, the layer is the truth now) by "
+            f"merging their Old layer with the NEW durable facts from this scene:\n"
+            f"- State now: location, wounds, physical/magical changes, new status, important items.\n"
+            f"- Relationships: concrete shifts toward specific characters and why.\n"
+            f"- Active goals, secrets, or deals that changed.\n"
+            f"STRICTLY FORBIDDEN:\n"
+            f"- Do NOT retell the scene plot beat by beat.\n"
+            f"- Do NOT repeat static traits already in the character card.\n"
+            f"- Do NOT write filler like 'без изменений', 'не изменился', 'продолжает путь', 'участвовал в сцене'.\n"
+            f"- Do NOT invent changes for a character who did not act or experience a lasting shift.")
     if entries:
         parts.append(
             "For each world entry listed that this scene really changed (a place destroyed or taken, an object lost "
-            "or found, a status or a ruler changed), one short line, one sentence, about how it is NOW. Leave out "
-            "entries the scene did not change: an empty list is fine. A line replaces the entry's old line.")
+            "or found, a status or a ruler changed), write one short sentence about how it is NOW. Omit unchanged "
+            "entries (`[]` is fine).")
     parts.append(LAYER_RULES.format(hint=hint))
-    parts.append('Answer as JSON: {"layers": [{"who": "<code>", "text": "..."}], '
+    parts.append('Answer strictly as JSON: {"layers": [{"who": "<code>", "text": "..."}], '
                  '"now_lines": [{"entry": "<code>", "line": "..."}]}.')
     system = "\n".join(parts)
-    sys_tokens = estimate_tokens(system) + (estimate_tokens(note) + 20 if note else 0) + 220
+    sys_tokens = estimate_tokens(system) + (estimate_tokens(note) + 20 if note else 0) + 120
     usable = max(120, budget - sys_tokens)
-    scene_budget = max(80, int(usable * 0.45))
+    scene_budget = max(60, int(usable * 0.45))
     scene_text = shorten(scene, scene_budget)
-    rest_budget = max(40, usable - estimate_tokens(scene_text) - 20)
-    per_item = max(24, min(350, rest_budget // max(1, len(people) + len(entries))))
+    rest_budget = max(60, usable - estimate_tokens(scene_text) - 20)
+    per_item = max(40, rest_budget // max(1, len(people) + len(entries)))
+    old_cap = min(max(target_tokens + 100, 600), max(30, int(per_item * 0.72)))
+    card_cap = min(180, max(20, int(per_item * 0.28)))
     user: list[str] = []
     if people:
         user.append("Characters:\n" + "\n\n".join(
-            f"{p['code']}: {p['name']}\nCard: {shorten(p['card'], max(12, per_item // 3)) or '(none)'}\n"
-            f"Old layer: {shorten(p['old'], max(16, per_item // 2)) or '(none yet)'}"
+            f"{p['code']}: {p['name']}\nCard: {shorten(p['card'], card_cap) or '(none)'}\n"
+            f"Old layer: {shorten(p['old'], old_cap) or '(none yet)'}"
             for p in people))
     if entries:
         user.append("World entries:\n" + "\n\n".join(
-            f"{e['code']}: {e['title']}\nText: {shorten(e['text'], min(180, max(12, per_item // 3)))}\n"
-            f"Old line: {shorten(e['old'], max(12, per_item // 3)) or '(none)'}"
+            f"{e['code']}: {e['title']}\nText: {shorten(e['text'], min(160, card_cap))}\n"
+            f"Old line: {shorten(e['old'], 120) or '(none)'}"
             for e in entries))
     user.append(f"The scene that just ended:\n{scene_text}")
     text = "\n\n".join(user)

@@ -275,3 +275,44 @@ def test_diaglog_activity_file_logging_and_clear(tmp_path):
     assert diaglog.clear(api, chat_id="chat-1") == 2
 
 
+def test_layers_garbage_filter_and_2_char_batching():
+    """`_is_garbage_layer` rejects filler/no-change replies, and `layers.make` batches 5 chars into 3 calls."""
+    import asyncio
+    from tavern.builtin_plugins.memory import layers
+
+    assert layers._is_garbage_layer("") is True
+    assert layers._is_garbage_layer("Без изменений.") is True
+    assert layers._is_garbage_layer("Персонаж не изменился в этой сцене.") is True
+    assert layers._is_garbage_layer("No significant changes.") is True
+    assert layers._is_garbage_layer("Сириэлен ранена в плечо и больше не доверяет Сильваннете.") is False
+
+    calls = []
+
+    class FakeLayerLLM:
+        async def generate_json(self, messages, *, schema=None):
+            calls.append(messages[-1].content)
+            return {
+                "layers": [{"who": "C1", "text": "Без изменений."},
+                           {"who": "C2", "text": "Герой получил ключ от башни и настороженно относится к магу."}],
+                "now_lines": [],
+            }
+
+    people = [
+        {"code": f"C{i}", "target": f"t{i}", "name": f"Герой{i}", "card": "Описание", "old": ""}
+        for i in range(1, 6)
+    ]
+    progress = []
+    got_layers, got_now = asyncio.run(layers.make(
+        FakeLayerLLM(),
+        "Сцена в башне. Все пятеро персонажей обсуждают ключ.",
+        people, [], 250,
+        on_progress=progress.append,
+    ))
+    assert len(calls) == 3  # 5 characters batched by MAX_PEOPLE_PER_CALL=2 -> 2 + 2 + 1
+    assert len(progress) == 3 and "(1/3)" in progress[0] and "(3/3)" in progress[2]
+    assert "t1" not in got_layers  # filtered out as garbage ("Без изменений.")
+    assert "t2" in got_layers
+    assert got_now == {}
+
+
+

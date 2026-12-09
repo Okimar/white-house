@@ -622,17 +622,23 @@ export default function setup(t) {
     const undo = async () => {
       if (await call("undo")) { await load(); if (refreshBoard) refreshBoard(); }
     };
+    const refreshLayers = async (all) => {
+      if (await call("layers_refresh", { all })) {
+        ui.toast(all ? "Полное обновление развития запущено в фоне" : "Повтор сбойных глав развития запущен");
+        if (refreshBoard) refreshBoard();
+      }
+    };
     if (!data) return html`<p class="muted" role=${error ? "alert" : "status"}>${error || "Загрузка…"}</p>`;
     return html`<div class="memory-chapters" data-slot="memory-layers">
       <div class="memory-toolbar">
         <button disabled=${busy || !data.undo} onClick=${undo}
           title="Отменить последнее ручное изменение">↶ ${data.undo ? "Отменить: " + data.undo : "Отменить"}</button>
-        <button disabled=${busy} onClick=${() => call("layers_refresh", { all: !(data.runs_failed && data.runs_failed.length) })}>
+        <button disabled=${busy} onClick=${() => refreshLayers(!(data.runs_failed && data.runs_failed.length))}>
           ${data.runs_failed && data.runs_failed.length ? "Повторить сбои" : "Обновить развитие"}
         </button>
       </div>
       <${RunErrorsBanner} ui=${ui} failed=${data.runs_failed} label="Развитие" busy=${busy}
-        onRetry=${() => call("layers_refresh", { all: false })} />
+        onRetry=${() => refreshLayers(false)} />
       <p class="muted memory-hint">${data.development_on
         ? `Карточка не меняется. После каждой закрытой главы модель обновляет «каким он стал сейчас» для присутствующих и упомянутых персонажей (до ${data.dev_tokens} т.); обработано глав: ${data.runs_done || 0}/${data.runs_total || 0}.`
         : "«Развитие персонажей» выключено в настройках дополнения: слои не обновляются и в промпт не идут."}</p>
@@ -827,7 +833,7 @@ export default function setup(t) {
         <button disabled=${busy} onClick=${checkStatuses}>Проверить статусы</button>
       </div>
       <${RunErrorsBanner} ui=${ui} failed=${data.runs_failed} label="Слово и нити" busy=${busy}
-        onRetry=${() => call("threads_check", {})} />
+        onRetry=${async () => { if (await call("threads_check", {})) { if (refreshBoard) refreshBoard(); } }} />
       <p class="muted memory-hint">${data.on
         ? `Свободные типы записей (клятва, обещание, сделка, долг, тайна, задание…). Закрытые (выполнено / снято) автоматически уходят из промпта. Обработано глав: ${data.runs_done || 0}/${data.runs_total || 0}.`
         : "«Слово и нити» выключены в настройках дополнения: новые записи не появляются и в промпт не идут."}</p>
@@ -1022,18 +1028,24 @@ export default function setup(t) {
     const undo = async () => {
       if (await call("undo")) { await load(); if (refreshBoard) refreshBoard(); }
     };
+    const refreshFaces = async (all) => {
+      if (await call("faces_refresh", { all })) {
+        ui.toast(all ? "Поиск и обновление лиц запущены в фоне" : "Повтор сбойных глав лиц запущен");
+        if (refreshBoard) refreshBoard();
+      }
+    };
     if (!data) return html`<p class="muted" role=${error ? "alert" : "status"}>${error || "Загрузка…"}</p>`;
     return html`<div class="memory-chapters" data-slot="memory-faces">
       <div class="memory-toolbar">
         <button disabled=${busy || !data.undo} onClick=${undo}
           title="Отменить последнее ручное изменение">↶ ${data.undo ? "Отменить: " + data.undo : "Отменить"}</button>
         <button aria-expanded=${adding} onClick=${() => setAdding(!adding)}>+ Добавить лицо</button>
-        <button disabled=${busy} onClick=${() => call("faces_refresh", { all: !(data.runs_failed && data.runs_failed.length) })}>
+        <button disabled=${busy} onClick=${() => refreshFaces(!(data.runs_failed && data.runs_failed.length))}>
           ${data.runs_failed && data.runs_failed.length ? "Повторить сбои" : "Найти / обновить"}
         </button>
       </div>
       <${RunErrorsBanner} ui=${ui} failed=${data.runs_failed} label="Лица" busy=${busy}
-        onRetry=${() => call("faces_refresh", { all: false })} />
+        onRetry=${() => refreshFaces(false)} />
       <p class="muted memory-hint">${data.on
         ? `Мини-карточки второстепенных персонажей без отдельной карточки (до ${data.tokens} т.). Обработано глав: ${data.runs_done || 0}/${data.runs_total || 0}.`
         : "«Второстепенные лица» выключены в настройках дополнения: новые мини-карточки не появляются и в промпт не идут."}</p>

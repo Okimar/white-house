@@ -355,5 +355,29 @@ async def test_saved_chunks_and_3level_autonomous_recall_drilldown(client, ctx, 
     assert len(ctx.chats.active_path(chat_id)) == msg_count_before
 
 
+async def test_layers_refresh_all_clears_unlocked_auto_and_preserves_locked(client, ctx, fake_llm):
+    """`layers_refresh(all=True)` clears unlocked auto layers for a clean rebuild while keeping locked/manual ones."""
+    from tests.integration.test_memory_layers import layer_chat, layers_view
+
+    setup, chat_id, ids = await layer_chat(client, ctx, fake_llm, persona=True)
+    await switch(client, chat_id)
+    ann_id = setup["ann"]["id"]
+    store = plugin_module("store")
+    # Seed an unlocked auto layer for Ann and a locked manual layer for user
+    store.put_anchored(ctx.db, chat_id, "development", ann_id, "Старый мусорный слой Анны.", ids[5],
+                       by="auto", locked=False)
+    store.put_anchored(ctx.db, chat_id, "development", "user", "Ручной слой игрока под замком.", ids[5],
+                       by="hand", locked=True)
+
+    res = await view(client, chat_id, "layers_refresh", all=True)
+    assert "members" in res
+    after = await layers_view(client, chat_id)
+    by_target = {m["target"]: m for m in after["members"]}
+    assert by_target[ann_id]["text"] == ""
+    assert by_target["user"]["text"] == "Ручной слой игрока под замком."
+    assert by_target["user"]["locked"] is True
+
+
+
 
 

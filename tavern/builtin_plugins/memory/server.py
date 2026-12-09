@@ -429,8 +429,13 @@ def setup(api: Any) -> None:
     def layers_refresh(payload: dict[str, Any]) -> dict[str, Any]:
         chat_id = on_chat(payload)
         storage = api.storage(chat_id)
+        all_flag = bool(payload.get("all"))
         reset = layers.refresh(api, chat_id, payload)
-        wake(chat_id, delay=0.2)
+        recall.invalidate(chat_id)
+        diaglog.info(api, "action", "layers_refresh",
+                     f"Запущено обновление развития ({'все главы' if all_flag else 'сбойные главы'})",
+                     chat_id=chat_id, reset=reset)
+        wake(chat_id, delay=0.1)
         api.notify("layers", chat_id=chat_id)
         return {"reset": reset, **layers.view(api, chat_id, storage)}
 
@@ -506,7 +511,9 @@ def setup(api: Any) -> None:
         chat_id = on_chat(payload)
         storage = api.storage(chat_id)
         reset = faces.refresh(api, chat_id, payload)
-        wake(chat_id, delay=0.2)
+        recall.invalidate(chat_id)
+        diaglog.info(api, "action", "faces_refresh", "Запущено обновление лиц", chat_id=chat_id, reset=reset)
+        wake(chat_id, delay=0.1)
         api.notify("faces", chat_id=chat_id)
         return {"reset": reset, **faces.view(api, chat_id, storage, payload)}
 

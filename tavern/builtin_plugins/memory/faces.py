@@ -338,8 +338,12 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
     if not full_req["messages"]:
         store.put_face_run(db, chat_id, chosen.row["id"], "done")
         return "done", None, ""
+    from . import diaglog
+
     live = [p for p in rows if p.row["state"] != "deleted"]
-    job.progress(sum(1 for p in live if (runs.get(p.row["id"]) or {}).get("state") == "done"), len(live), "лица")
+    chap_no = next((i for i, p in enumerate(live, 1) if p.row["id"] == chosen.row["id"]), 0)
+    done_n = sum(1 for p in live if (runs.get(p.row["id"]) or {}).get("state") == "done")
+    job.progress(done_n, len(live), f"Гл. {chap_no} · лица")
     user = cast.user_name(api.ctx, chat_id)
     active_budget = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
 
@@ -352,8 +356,16 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
     try:
         client = clients.get("faces")
         queue = summaries._split_chunks(full_req["messages"], max(450, int(active_budget * 0.45)))
+        done_ch = 0
         while queue:
             chunk = queue.pop(0)
+            total_est = done_ch + 1 + len(queue)
+            diaglog.set_activity(
+                api, chat_id, stage="faces", chapter_id=chosen.row["id"], chapter_no=chap_no,
+                chapter_title=chosen.row.get("title") or "",
+                detail=f"Глава {chap_no}: лица чанк {done_ch + 1}/{total_est} (бюджет {active_budget} т.)",
+                budget=active_budget,
+            )
             known = known_here(db, chat_id)
             stems = word_stems("\n".join(m.get("content") or "" for m in chunk))
             named = [f for f in known if mentioned(names_of(f), stems)]
@@ -384,25 +396,30 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
             req["known"] = known_here(db, chat_id)
             req["named"] = [f for f in req["known"] if f["id"] in {x["id"] for x in req["named"]}]
             apply(db, chat_id, path, req, items)
+            done_ch += 1
     except PluginRefused as exc:
         return "blocked", None, exc.message
     except ProviderError as exc:
         if exc.upstream_status == 429:
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", None, ""
+        diaglog.error(api, chat_id, "faces.fail", chapter=chap_no, error=summaries.failure_text(exc))
         res = _failed(db, chat_id, chosen, exc, runs)
         api.notify("faces", chat_id=chat_id)
         return res
     except AppError as exc:
         if exc.code == "no_connection":
             return "blocked", None, "нет подключения к модели для лиц"
+        diaglog.error(api, chat_id, "faces.fail", chapter=chap_no, error=summaries.failure_text(exc))
         res = _failed(db, chat_id, chosen, exc, runs)
         api.notify("faces", chat_id=chat_id)
         return res
     except StructuredOutputError as exc:
+        diaglog.error(api, chat_id, "faces.fail", chapter=chap_no, error=summaries.failure_text(exc))
         res = _failed(db, chat_id, chosen, exc, runs)
         api.notify("faces", chat_id=chat_id)
         return res
+    diaglog.info(api, chat_id, "faces.ok", chapter=chap_no, chunks=done_ch)
     store.put_face_run(db, chat_id, chosen.row["id"], "done")
     api.notify("faces", chat_id=chat_id)
     return "done", None, ""
