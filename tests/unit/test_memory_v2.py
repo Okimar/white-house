@@ -315,4 +315,40 @@ def test_layers_garbage_filter_and_2_char_batching():
     assert got_now == {}
 
 
+def test_recall_defaults_to_memory_model_and_threads_split_before_truncate():
+    """Recall uses Memory++ lightweight model by default (not heavy chat model); `threads.ask` raises on overflow when `allow_shrink=False`."""
+    import asyncio
+    import pytest
+    from tavern.builtin_plugins.memory import threads, work
+    from tavern.providers.base import ProviderError
+
+    class StubAPI:
+        def __init__(self, settings):
+            self.settings = settings
+            self.ctx = type("Ctx", (), {"db": None})()
+
+    # Default (no recall_model_source set) -> uses Memory++ model
+    c_default = work.Clients(StubAPI({"memory_connection": "conn-fast", "memory_model_name": "4-hydrogen-low"}), None)
+    assert c_default.which("recall") == ("conn-fast", "4-hydrogen-low")
+    # Explicit "chat" -> uses chat model ("", "")
+    c_chat = work.Clients(StubAPI({"memory_connection": "conn-fast", "memory_model_name": "4-hydrogen-low", "recall_model_source": "chat"}), None)
+    assert c_chat.which("recall") == ("", "")
+
+    # `threads.ask(..., allow_shrink=False)` propagates 400 overflow immediately so `_run_chunks` can split the chunk
+    calls = 0
+
+    class OverflowLLM:
+        async def generate_json(self, messages, *, schema=None):
+            nonlocal calls
+            calls += 1
+            raise ProviderError("prompt is too long: newest complete turn exceeds the estimated input token budget",
+                                reason="request", upstream_status=400)
+
+    req = {"lines": ["№1 А: тест"], "people": [{"code": "C1", "name": "А"}], "open": [], "quests": True}
+    with pytest.raises(ProviderError):
+        asyncio.run(threads.ask(OverflowLLM(), req, budget=4000, allow_shrink=False))
+    assert calls == 1  # raised immediately without truncating in place
+
+
+
 

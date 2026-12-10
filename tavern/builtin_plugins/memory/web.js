@@ -646,7 +646,7 @@ export default function setup(t) {
         ${data.members.map((m) => html`<${LayerCard} key=${chatId + ":" + m.target} ui=${ui} m=${m} busy=${busy} call=${call}
           chatId=${chatId} reloadLayers=${load} />`)}
       </ul>
-      <details class="memory-diag">
+      ${(data.now_on || data.now_lines.length > 0) && html`<details class="memory-diag">
         <summary>Строки «Сейчас:» для лорбуков (${data.now_lines.length})</summary>
         <div class="memory-diag-body">
           <p class="muted memory-hint">${data.now_on
@@ -657,7 +657,7 @@ export default function setup(t) {
             ${data.now_lines.map((l) => html`<${NowLine} key=${l.block_id} ui=${ui} l=${l} busy=${busy} call=${call} />`)}
           </ul>
         </div>
-      </details>
+      </details>`}
     </div>`;
   }
 
@@ -833,7 +833,12 @@ export default function setup(t) {
         <button disabled=${busy} onClick=${checkStatuses}>Проверить статусы</button>
       </div>
       <${RunErrorsBanner} ui=${ui} failed=${data.runs_failed} label="Слово и нити" busy=${busy}
-        onRetry=${async () => { if (await call("threads_check", {})) { if (refreshBoard) refreshBoard(); } }} />
+        onRetry=${async () => {
+          if (await call("threads_refresh", { all: false })) {
+            ui.toast("Повтор сбойных глав «Слово и нити» запущен в фоне");
+            if (refreshBoard) refreshBoard();
+          }
+        }} />
       <p class="muted memory-hint">${data.on
         ? `Свободные типы записей (клятва, обещание, сделка, долг, тайна, задание…). Закрытые (выполнено / снято) автоматически уходят из промпта. Обработано глав: ${data.runs_done || 0}/${data.runs_total || 0}.`
         : "«Слово и нити» выключены в настройках дополнения: новые записи не появляются и в промпт не идут."}</p>

@@ -219,7 +219,7 @@ class Clients:
         self._made: dict[tuple[str, str], Any] = {}
 
     def which(self, role: str) -> tuple[str, str]:
-        if role == "recall" and str(self.api.settings.get("recall_model_source") or "chat") == "chat":
+        if role == "recall" and str(self.api.settings.get("recall_model_source") or "memory") == "chat":
             return "", ""
         return resolve_model_target(self.api, self.chat_id)
 

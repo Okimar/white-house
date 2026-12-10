@@ -486,8 +486,19 @@ def setup(api: Any) -> None:
         wake(chat_id, delay=0.2)
         return {"checked": checked, **threads.view(api, chat_id, storage)}
 
+    def threads_refresh(payload: dict[str, Any]) -> dict[str, Any]:
+        chat_id = on_chat(payload)
+        storage = api.storage(chat_id)
+        reset = threads.refresh(api, chat_id, payload)
+        recall.invalidate(chat_id)
+        diaglog.info(api, "action", "threads_refresh", "Запущен повтор «Слово и нити»", chat_id=chat_id, reset=reset)
+        wake(chat_id, delay=0.1)
+        api.notify("threads", chat_id=chat_id)
+        return {"reset": reset, **threads.view(api, chat_id, storage)}
+
     reg("threads", threads_view)
     reg("threads_check", threads_check)
+    reg("threads_refresh", threads_refresh)
 
     # «Лица», mini-cards of side characters (faces.py)
     def face_hand(fn: Any) -> Any:

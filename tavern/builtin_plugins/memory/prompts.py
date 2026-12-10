@@ -413,29 +413,37 @@ def thread_messages(lines: list[str], people: list[dict[str, str]], open_threads
     """The request of the threads step for one closed chapter (or status review), strictly bounded within `max_tokens`."""
     cap = max(EMERGENCY_MIN_TOKENS, int(max_tokens))
     hint = language_hint("\n".join(lines))
-    system = "\n".join([
-        "You keep the memory of a long roleplay chat: commitments, vows, promises, deals, debts, secrets, threats, "
-        "tasks, prophecies, or key facts/claims characters gave their word on. Read the scene (each message has its "
-        "number) and answer two things.",
-        f"1. New records: important commitments or turning-point statements in this scene. Use a short free-form "
-        f"`kind` in the language of the scene{hint} (1-3 words, e.g. обещание, клятва, сделка, долг, тайна, угроза, "
-        f"задание, уговор, запрет — pick whatever fits naturally, do NOT force everything into fixed labels)."
-        + (" Include tasks/quests when taken." if quests else " Skip trivial quests."),
-        "For each record: `kind` (short label); `pinned` (true ONLY for enduring vows/principles/rules the character "
-        "must always keep in mind, else false); `who` (code from People); `to` (code, or \"\" for everyone/world); "
-        "`quote` (EXACT words copied character for character from that message, 1-2 sentences, never paraphrased); "
-        "`message_no` (message number); `importance` (1 minor, 2 matters, 3 key); `knows` (for secrets, codes of "
-        "everyone who knows it now, teller included).",
-        "2. Status updates of the Open records listed (T1, T2...): check EVERY open record carefully against the scene! "
-        "If an obligation, promise, deal, debt, or task was fulfilled -> `kept`; violated/betrayed -> `broken`; "
-        "cancelled, released, forgiven, expired or made moot -> `dropped`; if a secret was told to someone new -> "
-        "`told` with their codes and `status` `active`. Include `message_no` and a few words `note` why.",
-        "Only what the scene really says. Small talk and idle chatter are not records. Do not repeat an open record "
-        "as new. Empty lists are fine. No meta talk.",
-        'Answer as JSON: {"new": [{"kind": "...", "pinned": false, "who": "C1", "to": "C2", "quote": "...", '
-        '"message_no": 12, "importance": 2, "knows": []}], '
-        '"changes": [{"id": "T1", "status": "kept", "message_no": 15, "note": "..."}]}.',
-    ])
+    if cap <= 900:
+        system = (
+            f"Extract commitments/vows/promises/deals/debts/secrets/tasks from the scene{hint} and update Open records "
+            f"(kept/broken/dropped). `quote` must be exact words from `message_no`. Empty lists are fine.\n"
+            f'JSON: {{"new":[{{"kind":"...","pinned":false,"who":"C1","to":"C2","quote":"...","message_no":1,"importance":2,"knows":[]}}],'
+            f'"changes":[{{"id":"T1","status":"kept","message_no":2,"note":"..."}}]}}.'
+        )
+    else:
+        system = "\n".join([
+            "You keep the memory of a long roleplay chat: commitments, vows, promises, deals, debts, secrets, threats, "
+            "tasks, prophecies, or key facts/claims characters gave their word on. Read the scene (each message has its "
+            "number) and answer two things.",
+            f"1. New records: important commitments or turning-point statements in this scene. Use a short free-form "
+            f"`kind` in the language of the scene{hint} (1-3 words, e.g. обещание, клятва, сделка, долг, тайна, угроза, "
+            f"задание, уговор, запрет — pick whatever fits naturally, do NOT force everything into fixed labels)."
+            + (" Include tasks/quests when taken." if quests else " Skip trivial quests."),
+            "For each record: `kind` (short label); `pinned` (true ONLY for enduring vows/principles/rules the character "
+            "must always keep in mind, else false); `who` (code from People); `to` (code, or \"\" for everyone/world); "
+            "`quote` (EXACT words copied character for character from that message, 1-2 sentences, never paraphrased); "
+            "`message_no` (message number); `importance` (1 minor, 2 matters, 3 key); `knows` (for secrets, codes of "
+            "everyone who knows it now, teller included).",
+            "2. Status updates of the Open records listed (T1, T2...): check EVERY open record carefully against the scene! "
+            "If an obligation, promise, deal, debt, or task was fulfilled -> `kept`; violated/betrayed -> `broken`; "
+            "cancelled, released, forgiven, expired or made moot -> `dropped`; if a secret was told to someone new -> "
+            "`told` with their codes and `status` `active`. Include `message_no` and a few words `note` why.",
+            "Only what the scene really says. Small talk and idle chatter are not records. Do not repeat an open record "
+            "as new. Empty lists are fine. No meta talk.",
+            'Answer as JSON: {"new": [{"kind": "...", "pinned": false, "who": "C1", "to": "C2", "quote": "...", '
+            '"message_no": 12, "importance": 2, "knows": []}], '
+            '"changes": [{"id": "T1", "status": "kept", "message_no": 15, "note": "..."}]}.',
+        ])
     people_block = "People:\n" + "\n".join(f"{p['code']}: {p['name']}" for p in people)
     base_overhead = estimate_tokens(system) + estimate_tokens(people_block) + 220
     usable = max(120, cap - base_overhead)

@@ -328,7 +328,7 @@ def plan(api: Any, chat_id: str, path: list[dict[str, Any]], p: chapters.Placed,
 
 
 async def ask(llm: Any, request: dict[str, Any], *, budget: int = prompts.MAX_INPUT_TOKENS,
-              on_shrink: Any = None) -> dict[str, Any]:
+              on_shrink: Any = None, allow_shrink: bool = True) -> dict[str, Any]:
     current = max(prompts.EMERGENCY_MIN_TOKENS, int(budget or prompts.MAX_INPUT_TOKENS))
     for attempt in range(6):
         messages = prompts.thread_messages(request["lines"], request["people"], request["open"],
@@ -336,7 +336,7 @@ async def ask(llm: Any, request: dict[str, Any], *, budget: int = prompts.MAX_IN
         try:
             return await llm.generate_json(messages, schema=prompts.THREAD_SCHEMA)
         except ProviderError as exc:
-            if not is_context_overflow(exc) or attempt == 5 or current <= prompts.EMERGENCY_MIN_TOKENS:
+            if not allow_shrink or not is_context_overflow(exc) or attempt == 5 or current <= prompts.EMERGENCY_MIN_TOKENS:
                 raise
             current = max(prompts.EMERGENCY_MIN_TOKENS, current // 2)
             if on_shrink is not None:
@@ -431,15 +431,19 @@ def apply(db: Any, chat_id: str, p: chapters.Placed | None, request: dict[str, A
     return {"new": made, "changed": changed}
 
 
-async def _call_ask(client: Any, req: dict[str, Any], job: Any, budget: int, on_shrink: Any) -> dict[str, Any]:
+async def _call_ask(client: Any, req: dict[str, Any], job: Any, budget: int, on_shrink: Any,
+                    *, allow_shrink: bool = True) -> dict[str, Any]:
     async def run_one() -> dict[str, Any]:
         try:
-            return await ask(client, req, budget=budget, on_shrink=on_shrink)
+            return await ask(client, req, budget=budget, on_shrink=on_shrink, allow_shrink=allow_shrink)
         except TypeError:  # tests monkeypatching `threads.ask` with older signature
             try:
-                return await ask(client, req, budget=budget)
+                return await ask(client, req, budget=budget, on_shrink=on_shrink)
             except TypeError:
-                return await ask(client, req)
+                try:
+                    return await ask(client, req, budget=budget)
+                except TypeError:
+                    return await ask(client, req)
 
     return await (job.step(run_one) if job is not None else run_one())
 
@@ -461,7 +465,7 @@ async def _run_chunks(api: Any, chat_id: str, path: list[dict[str, Any]], p: cha
         if on_shrink is not None:
             on_shrink(new_b)
 
-    chunk_budget = max(400, int(active_budget * 0.40))
+    chunk_budget = min(1500, max(350, int(active_budget * 0.25)))
     queue = summaries._split_chunks(messages, chunk_budget)
     totals = {"new": 0, "changed": 0}
     done_chunks = 0
@@ -478,7 +482,7 @@ async def _run_chunks(api: Any, chat_id: str, path: list[dict[str, Any]], p: cha
         req = _build_request(api, chat_id, path, p, chunk, people,
                              max_tokens=active_budget, open_only_active=open_only_active)
         try:
-            value = await _call_ask(client, req, job, active_budget, _note)
+            value = await _call_ask(client, req, job, active_budget, _note, allow_shrink=(len(chunk) == 1))
         except ProviderError as exc:
             if is_context_overflow(exc) and len(chunk) > 1:
                 mid = len(chunk) // 2
@@ -546,30 +550,42 @@ async def step(api: Any, chat_id: str, path: list[dict[str, Any]], job: Any, cli
     chap_no = next((i for i, p in enumerate(live, 1) if p.row["id"] == chosen.row["id"]), 0)
     job.progress(sum(1 for p in live if (runs.get(p.row["id"]) or {}).get("state") == "done"), len(live),
                  f"Гл. {chap_no} · слово и нити")
+    from . import diaglog
+
     on_shrink = (lambda b: clients.note_budget("threads", b)) if hasattr(clients, "note_budget") else None
     try:
         client = clients.get("threads")
-        await _run_chunks(api, chat_id, path, chosen, messages, people, client, job, budget,
-                          on_shrink=on_shrink, chap_no=chap_no)
+        totals = await _run_chunks(api, chat_id, path, chosen, messages, people, client, job, budget,
+                                   on_shrink=on_shrink, chap_no=chap_no)
     except PluginRefused as exc:
+        diaglog.warn(api, "threads", "blocked", exc.message, chat_id=chat_id, chapter_no=chap_no)
         return "blocked", None, exc.message
     except ProviderError as exc:
         if exc.upstream_status == 429:
             await job.rate_wait(embeddings.RATE_WAIT)
             return "rate", None, ""
+        diaglog.error(api, "threads", "fail", f"Глава {chap_no}: {summaries.failure_text(exc)}",
+                      chat_id=chat_id, chapter_no=chap_no, error=summaries.failure_text(exc))
         res = _failed(db, chat_id, chosen, exc, runs)
         api.notify("threads", chat_id=chat_id)
         return res
     except AppError as exc:
         if exc.code == "no_connection":
             return "blocked", None, "нет подключения к модели для «Слова и нитей»"
+        diaglog.error(api, "threads", "fail", f"Глава {chap_no}: {summaries.failure_text(exc)}",
+                      chat_id=chat_id, chapter_no=chap_no, error=summaries.failure_text(exc))
         res = _failed(db, chat_id, chosen, exc, runs)
         api.notify("threads", chat_id=chat_id)
         return res
     except StructuredOutputError as exc:
+        diaglog.error(api, "threads", "fail", f"Глава {chap_no}: {summaries.failure_text(exc)}",
+                      chat_id=chat_id, chapter_no=chap_no, error=summaries.failure_text(exc))
         res = _failed(db, chat_id, chosen, exc, runs)
         api.notify("threads", chat_id=chat_id)
         return res
+    diaglog.info(api, "threads", "ok",
+                 f"Глава {chap_no}: новых={totals['new']}, обновлено={totals['changed']}",
+                 chat_id=chat_id, chapter_no=chap_no)
     store.put_run(db, store.THREAD_RUNS, chat_id, chosen.row["id"], "done")
     api.notify("threads", chat_id=chat_id)
     return "done", None, ""
