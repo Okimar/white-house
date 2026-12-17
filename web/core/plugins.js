@@ -73,6 +73,7 @@ export function pluginSummary(id) { return current.get(id) || null; }
 // The message box registers itself here so plugins can read and edit what is typed.
 let composerBridge = null;
 export function setComposerBridge(bridge) { composerBridge = bridge; }
+export function getComposerBridge() { return composerBridge; }
 
 // A message box takes text a plugin hands over (t.insertText): the chat composer and the assistant's box.
 export function useTextInput(target, fn) {

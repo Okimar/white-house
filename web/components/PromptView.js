@@ -88,18 +88,27 @@ export function PromptView({ message, onClose, onError }) {
   const [error, setError] = useState("");
   useEscape(onClose);
 
+  const isFailedPrompt = Boolean(message && message.promptId);
+
   const load = () => {
     setError("");
-    api.get(`/messages/${message.id}/prompt?swipe=${message.active_swipe}`)
+    setMissing("");
+    const url = isFailedPrompt
+      ? `/prompt-records/${message.promptId}`
+      : `/messages/${message.id}/prompt?swipe=${message.active_swipe}`;
+    api.get(url)
       .then(setRecord)
       .catch((e) => (e.code === "no_prompt" ? setMissing(e.message) : setError(e.message)));
   };
-  useEffect(load, [message.id, message.active_swipe]);
+  useEffect(load, [message.id, message.active_swipe, message.promptId]);
 
   const count = async () => {
     setCounting(true);
     try {
-      const result = await api.post(`/messages/${message.id}/prompt/count?swipe=${message.active_swipe}`);
+      const url = isFailedPrompt
+        ? `/prompt-records/${message.promptId}/count`
+        : `/messages/${message.id}/prompt/count?swipe=${message.active_swipe}`;
+      const result = await api.post(url);
       setExact(result.tokens);
     } catch (e) {
       onError(e.message);
@@ -120,10 +129,15 @@ export function PromptView({ message, onClose, onError }) {
     (dropped.examples || []).length ? `примеры диалогов: ${dropped.examples.join(", ")}` : "",
   ].filter(Boolean);
 
+  const title = isFailedPrompt
+    ? "Что видела модель — неудачный запрос"
+    : `Что видела модель — №${message.depth + 1}`;
+  const failedReason = meta.error || (isFailedPrompt ? message.error : "");
+
   return html`
     <div class="overlay" ...${backdrop(onClose)}>
       <div class="dialog wide" data-slot="dialog" role="dialog" aria-modal="true" aria-labelledby="prompt-view-title">
-        <div class="side-head"><strong id="prompt-view-title">Что видела модель — №${message.depth + 1}</strong><span class="spacer"></span>
+        <div class="side-head"><strong id="prompt-view-title">${title}</strong><span class="spacer"></span>
           <${IconButton} icon="x" label="Закрыть" onClick=${onClose} /></div>
         ${missing && html`<p class="muted">Для этого сообщения промпт не сохранён: оно написано вручную,
           импортировано или создано до появления этой функции.</p>`}
@@ -132,6 +146,7 @@ export function PromptView({ message, onClose, onError }) {
           ? html`<${Versions} entry=${versionsOf} onBack=${() => setVersionsOf(null)} onError=${onError} />`
           : html`
           <div class="prompt-meta">
+            ${failedReason && html`<div class="notice prompt-error-notice" role="alert">Запрос завершился ошибкой: ${failedReason}</div>`}
             <div>Пресет: <strong>${meta.preset_name}</strong> · модель: <strong>${meta.model || "—"}</strong>
               ${` (${meta.connection_name})`}</div>
             <div>Примерно <strong class="tabular">${estimate}</strong> ${tokenWord(estimate)}${meta.max_context_tokens ? html` из <span class="tabular">${meta.max_context_tokens}</span>` : ""}${reserve ? html`, из них <span class="tabular">${reserve}</span> оставлено под ответ` : ""}

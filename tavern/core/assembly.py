@@ -794,11 +794,14 @@ def assemble(data: PromptInput) -> Prompt:
         return (_tokens(before) + _tokens(after) + _tokens(messages) + _tokens(tail) + _tokens(head)
                 + _tokens(filler) + _tokens(nudge) + sum(_cost(i.entry) for i in injections))
 
+    reserved_dropped: list[Entry] = []
     if data.max_context_tokens:
-        def drop_oldest(keep: int, limit: int) -> None:
+        def drop_oldest(keep: int, limit: int, record: list[Entry] | None = None) -> None:
             while len(messages) > keep and total() > limit:
-                messages.pop(0)
+                removed = messages.pop(0)
                 dropped["messages"] += 1
+                if record is not None:
+                    record.append(removed)
 
         # SillyTavern fills the window with the history first and adds example dialogues only while room is left:
         # in mode «room» a member's examples (with their separators) go, whole, before any chat message.
@@ -820,8 +823,10 @@ def assemble(data: PromptInput) -> Prompt:
             keep = max(keep, sum(1 for i in tail_ids if f"message:{i}" in sent_now))
         # History first: only reserve room for memory when the full prompt actually exceeds the window.
         if total() > data.max_context_tokens:
+            drop_oldest(keep, data.max_context_tokens)
             reserve = data.memory_reserve if cond else 0
-            drop_oldest(keep, data.max_context_tokens - reserve)
+            if reserve > 0:
+                drop_oldest(keep, data.max_context_tokens - reserve, reserved_dropped)
         for _, entry in sorted(ranked, key=lambda r: r[0]):  # a plugin's text that is not a must goes before cards
             if total() <= data.max_context_tokens:
                 break
@@ -847,7 +852,7 @@ def assemble(data: PromptInput) -> Prompt:
         left_out = {i for i in visible_ids if i not in sent_ids}
         reserve_left = data.memory_reserve or None
         used = 0
-        chosen: list[tuple[int, int, Entry]] = []  # (story order, list order, entry)
+        chosen: list[tuple[int, int, tuple[Extra, Entry]]] = []  # (story order, list order, (extra, entry))
         groups_sent: set[str] = set()
         groups_missed: dict[str, str] = {}  # group -> the label of its first alternative that did not fit
         for position, extra in enumerate(cond):
@@ -875,13 +880,28 @@ def assemble(data: PromptInput) -> Prompt:
                 else:
                     dropped["extras"].append(extra.label)
                 continue
-            chosen.append((position if extra.order is None else extra.order, position, entry))
+            chosen.append((position if extra.order is None else extra.order, position, (extra, entry)))
             used += cost
             if extra.group:
                 groups_sent.add(extra.group)
             dropped["memory"].append(extra.label)
         dropped["extras"].extend(label for group, label in groups_missed.items() if group not in groups_sent)
-        put_at_slot([entry for _, _, entry in sorted(chosen, key=lambda c: (c[0], c[1]))])
+        if chosen:
+            ordered = [pair for _, _, pair in sorted(chosen, key=lambda c: (c[0], c[1]))]
+            at_slot = [entry for extra, entry in ordered if extra.place != "depth"]
+            if at_slot:
+                put_at_slot(at_slot)
+            for idx, (extra, entry) in enumerate(ordered):
+                if extra.place == "depth":
+                    injections.append(_Injection(extra.depth, entry, cat=CAT_EXTRA, sub=idx))
+        elif reserved_dropped and data.max_context_tokens:
+            # No conditional memory item qualified/fit: return the provisionally reserved space to chat history.
+            for entry in reversed(reserved_dropped):
+                if total() + _cost(entry) <= data.max_context_tokens:
+                    messages.insert(0, entry)
+                    dropped["messages"] = max(0, dropped["messages"] - 1)
+                else:
+                    break
     if slot_list is not None and slot in slot_list:
         slot_list.remove(slot)
     for key in ("extras", "memory", "examples"):  # without a plugin the record is what it always was

@@ -80,7 +80,7 @@ export function followRun(runId, onEvent) {
   // good by the browser; report it instead of leaving the UI waiting forever.
   source.onerror = () => {
     if (source.readyState === EventSource.CLOSED) {
-      onEvent({ type: "error", message: null,
+      onEvent({ type: "error", reload: true,
         error: { code: "connection_lost", message: "Потеряна связь с генерацией" } });
     }
   };

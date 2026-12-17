@@ -12,7 +12,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from tavern.api.util import BadRequest, ctx_of, field, json_body, read_body
-from tavern.services import assistant, assistant_files, assistant_screenshots, profiles, spending
+from tavern.services import assistant, assistant_files, assistant_screenshots, assistant_ui, profiles, spending
 
 
 async def overview(request: Request) -> JSONResponse:
@@ -82,6 +82,15 @@ async def upload_screenshot(request: Request) -> JSONResponse:
         return JSONResponse({"ok": True})
     assistant_screenshots.accept(ctx, ident, await read_body(request, assistant_screenshots.MAX_BYTES))
     return JSONResponse({"ok": True}, status_code=201)
+
+
+async def upload_ui_reply(request: Request) -> JSONResponse:
+    """Body: JSON reply from the open page for a pending `assistant_ui` request."""
+    ident = request.path_params["id"]
+    ctx = ctx_of(request)
+    body = await json_body(request)
+    assistant_ui.accept(ctx, ident, body)
+    return JSONResponse({"ok": True})
 
 
 async def export_chat(request: Request) -> Response:
@@ -177,6 +186,7 @@ routes = [
     Route("/assistant/chats/{id}", delete_chat, methods=["DELETE"]),
     Route("/assistant/files", upload_file, methods=["POST"]),
     Route("/assistant/screenshots/{id}", upload_screenshot, methods=["POST"]),
+    Route("/assistant/ui/{id}", upload_ui_reply, methods=["POST"]),
     Route("/assistant/import", import_chat, methods=["POST"]),
     Route("/assistant/chats/{id}/export", export_chat, methods=["GET"]),
     Route("/assistant/chats/{id}/send", send, methods=["POST"]),

@@ -172,7 +172,8 @@ async def start_sweep_work(client, ctx, fake_llm, book: dict, request: str = "П
     return conv
 
 
-async def test_every_entry_of_a_big_book_is_handed_over_and_counted(client, ctx, fake_llm):
+async def test_every_entry_of_a_big_book_is_handed_over_and_counted(client, ctx, fake_llm, monkeypatch):
+    monkeypatch.setattr(engine, "MINI_PLAN", True)
     book, blocks = await book_with(ctx, 25)
     conv = await start_sweep_work(client, ctx, fake_llm, book)
     fake_llm.queue(
@@ -331,7 +332,8 @@ async def test_a_technical_question_is_dropped_and_the_writer_is_told_to_decide(
 # --- 5: a mini-plan before each item -----------------------------------------------------------------------
 
 
-async def test_each_item_gets_a_mini_plan_that_is_pinned_while_it_is_done(client, ctx, fake_llm):
+async def test_each_item_gets_a_mini_plan_that_is_pinned_while_it_is_done(client, ctx, fake_llm, monkeypatch):
+    monkeypatch.setattr(engine, "MINI_PLAN", True)
     book = (await client.post("/api/lorebooks", json={"name": "Город"})).json()
     conv = await setup(client)
     fake_llm.queue(BIG, J(say="В:", questions=[{"text": "Тон?", "options": ["М", "С"], "default": 0}]))

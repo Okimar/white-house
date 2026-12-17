@@ -345,10 +345,11 @@ async def test_the_assistant_writes_adapts_and_undoes_skills_and_never_changes_b
 
 
 def test_the_prompts_say_what_the_assistant_cannot_do():
-    assert "WHAT YOU CANNOT DO" in engine.HONESTY and "pictures" in engine.HONESTY and "`screenshot` tool" in engine.HONESTY
+    assert "WHAT YOU CANNOT DO" in engine.HONESTY and "pictures" in engine.HONESTY and "ui_state" in engine.HONESTY
+    assert "NEVER take screenshots" in engine.HONESTY
     assert "do not invent a workaround" in " ".join(engine.HONESTY.split())
     assert 'starts with "CANNOT:"' in engine.PLAN and "CANNOT:" in engine.REPORT
-    assert "pictures, running code; the screen only through the screenshot tool" in engine.CHECKS[0] and "no workaround" in engine.CHECKS[0]
+    assert "ui_state and ui_action without screenshots" in engine.CHECKS[0] and "no workaround" in engine.CHECKS[0]
     assert "web_search" in engine.SYSTEM and "never you" in engine.SYSTEM
     assert "cannot give you a tool you do not have" in skills.NOTICE
 

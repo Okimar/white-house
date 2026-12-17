@@ -62,7 +62,10 @@ PARAMS: list[dict[str, Any]] = [
     # Tools
     {"id": "web_search", "group": "tools", "label": "Поиск в интернете", "type": "bool", "default": True,
      "kinds": ALL, "hint": "Модель может искать в интернете (где сервис это умеет; бывает платно)"},
-    # Prompt cache (Claude): the service keeps the unchanged start of the request and bills it much cheaper
+    # Prompt cache: keep the unchanged start of the request so the provider's KV-cache saves tokens
+    {"id": "preserve_cache", "group": "cache", "label": "Запретить «Память++» сбрасывать кэш", "type": "bool",
+     "default": True, "kinds": ALL, "send": False,
+     "hint": "Замораживает начало промпта (оглавление, развитие, закреплённые записи, «Сейчас:»), а динамическую память кладёт в конец чата, чтобы не сбрасывать KV-кэш провайдера. Обновить начало можно кнопкой «Сбросить кэш»."},
     {"id": "cache_system", "group": "cache", "label": "Кэш начала запроса", "type": "bool", "default": False,
      "kinds": (ANTHROPIC,), "hint": "Помечать для кэша системные тексты и инструменты (дешевле, если начало не меняется)"},
     {"id": "cache_depth", "group": "cache", "label": "Кэш по глубине", "type": "int", "min": -1, "max": 100,

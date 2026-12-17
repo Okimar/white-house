@@ -20,10 +20,11 @@ import { NewChatPicker, CharacterChats, RecentChats } from "./components/NewChat
 import { Settings } from "./components/Settings.js";
 import { Members } from "./components/Members.js";
 import { CharacterEditor } from "./components/CharacterEditor.js";
+import { LorebookEditor } from "./components/Lorebooks.js";
 import { PromptView } from "./components/PromptView.js";
 import { MessageNotes, Notes, NotesByNumbers } from "./components/Notes.js";
 import { ROLES } from "./components/roles.js";
-import { pluginNotice, runPluginComposerButton, runPluginMessageButton, setPluginEnv, statusChips, syncPlugins, usePluginUi } from "./core/plugins.js";
+import { pluginNotice, runPluginComposerButton, runPluginMessageButton, setPluginEnv, statusChips, syncPlugins, usePluginUi, getComposerBridge } from "./core/plugins.js";
 import { disabledPluginHints } from "./core/pluginHints.js";
 import { PanelButtons, Panels } from "./components/PluginTree.js";
 import { PluginWindows, StatusChips, WindowButtons } from "./components/PluginWindow.js";
@@ -32,13 +33,14 @@ import { Assistant } from "./components/Assistant.js";
 import { Search } from "./components/Search.js";
 import { BackupWarning } from "./components/Backups.js";
 import { Icon, IconButton } from "./components/Icon.js";
-import { MenuButton, openMenu } from "./components/Menu.js";
+import { MenuButton, openMenu, closeMenu } from "./components/Menu.js";
 import { DialogHost, ask, askText } from "./components/Dialogs.js";
 import { EmptyNote, Pending } from "./components/State.js";
 import { dismiss, notify, subscribe } from "./core/notify.js";
 import { handleCapture } from "./core/capture.js";
+import { handleAssistantUi, setAssistantUiBridge } from "./core/assistantUi.js";
 import { useEscape } from "./core/keys.js";
-import { useLayout, setMenuFolded } from "./core/layout.js";
+import { useLayout, setMenuFolded, setMenuMode } from "./core/layout.js";
 
 // The page must open with the browser's storage blocked (private window, site data off): every access is guarded.
 const store = {
@@ -262,6 +264,7 @@ function App() {
   const [showMembers, setShowMembers] = useState(false);
   const [members, setMembers] = useState([]); // of the open chat: avatars by reply, "ответь ты" buttons
   const [editingCharacter, setEditingCharacter] = useState(undefined); // id, null = new, undefined = closed
+  const [editingLorebook, setEditingLorebook] = useState(null); // lorebook id opened by assistant ui_action
   const [promptOf, setPromptOf] = useState(null); // message whose prompt is shown
   const [showNotes, setShowNotes] = useState(false);
   const [notesNumbers, setNotesNumbers] = useState(null); // "1-52 68-72" open in the window over the chat
@@ -272,7 +275,17 @@ function App() {
   const [plugins, setPlugins] = useState({ plugins: [], commands: [], generators: [] }); // GET /plugins
   const [asks, setAsks] = useState([]); // plugins asking to call a model (access setting "ask")
 
-  const onError = useCallback((message) => notify(message, "error"), []);
+  const onError = useCallback((message, promptId = null) => {
+    if (promptId) {
+      notify(message, {
+        kind: "error",
+        timeout: 12000,
+        action: { label: "Что видела модель", onClick: () => setPromptOf({ promptId, error: message }) },
+      });
+    } else {
+      notify(message, "error");
+    }
+  }, []);
   useEffect(() => subscribe((next) => {
     clearTimeout(toastExitTimer.current);
     if (next) {
@@ -317,6 +330,7 @@ function App() {
       else if (event.type === "assistant_changed") assistantRef.current.changed();
       else if (event.type === "assistant_show") assistantRef.current.show(event);
       else if (event.type === "assistant_capture") handleCapture(event);
+      else if (event.type === "assistant_ui") handleAssistantUi(event);
       else if (event.type === "assistant_state") loadAssistantState();
       else if (event.type === "backups") { loadBackupStatus(); window.dispatchEvent(new Event("tavern:backups")); }
       else if (event.type === "restored") location.reload();
@@ -393,6 +407,132 @@ function App() {
       else if (event.character_id) setEditingCharacter(event.character_id);
     },
   };
+  setAssistantUiBridge({
+    getState: () => {
+      const dialogs = [];
+      if (showSettings) dialogs.push({ kind: "settings", tab: typeof showSettings === "string" ? showSettings : "main" });
+      if (showMembers) dialogs.push({ kind: "members" });
+      if (showNotes) dialogs.push({ kind: "notes" });
+      if (editingCharacter !== undefined) dialogs.push({ kind: "character_editor", character_id: editingCharacter });
+      if (editingLorebook) dialogs.push({ kind: "lorebook_editor", lorebook_id: editingLorebook });
+      if (showSearch) dialogs.push({ kind: "search" });
+      if (promptOf) dialogs.push({ kind: "prompt_view", message_id: promptOf.id });
+      if (pickingNewChat) dialogs.push({ kind: "new_chat_picker" });
+      if (showCharacterChats) dialogs.push({ kind: "character_chats" });
+      const cb = getComposerBridge();
+      return {
+        screen: chat.chat ? "chat" : "home",
+        layout: { menu_mode: menuMode, menu_folded: menuFolded, sheet, reading_mode: reading },
+        open_chat: chat.chat ? {
+          id: chat.chat.id,
+          title: chat.chat.title || "",
+          running: Boolean(chat.running),
+          chat_view: (chat.chat.meta && chat.chat.meta.chat_view) || settings.chat_view || "bubbles",
+          messages_loaded: chat.messages.length,
+        } : null,
+        open_dialogs: dialogs,
+        composer: cb ? { text_length: (cb.text() || "").length } : null,
+      };
+    },
+    act: async (action, payload) => {
+      if (action === "go_home") { goHome(); return { did: "go_home" }; }
+      if (action === "open_chat") {
+        const cid = payload.chat_id;
+        if (!cid) throw new Error("Укажите chat_id");
+        open(cid);
+        if (payload.message_id) setPendingFound({ chat_id: cid, id: payload.message_id });
+        return { did: "open_chat", chat_id: cid };
+      }
+      if (action === "open_settings") {
+        setShowSettings(payload.tab || "main");
+        return { did: "open_settings", tab: payload.tab || "main" };
+      }
+      if (action === "close_dialogs") {
+        setShowSettings(false);
+        setShowMembers(false);
+        setShowNotes(false);
+        setEditingCharacter(undefined);
+        setEditingLorebook(null);
+        setShowSearch(false);
+        setPromptOf(null);
+        setPickingNewChat(false);
+        setShowCharacterChats(false);
+        setSheet(null);
+        closeMenu();
+        return { did: "close_dialogs" };
+      }
+      if (action === "open_character") {
+        setEditingCharacter(payload.character_id === undefined ? null : payload.character_id);
+        return { did: "open_character", character_id: payload.character_id ?? null };
+      }
+      if (action === "open_lorebook") {
+        if (!payload.lorebook_id) throw new Error("Укажите lorebook_id");
+        setEditingLorebook(payload.lorebook_id);
+        return { did: "open_lorebook", lorebook_id: payload.lorebook_id };
+      }
+      if (action === "open_members") {
+        if (!chat.chat) throw new Error("Сначала откройте чат");
+        setShowMembers(true);
+        return { did: "open_members" };
+      }
+      if (action === "open_notes") {
+        if (!chat.chat) throw new Error("Сначала откройте чат");
+        setShowNotes(true);
+        return { did: "open_notes" };
+      }
+      if (action === "open_search") { openSearch(); return { did: "open_search" }; }
+      if (action === "open_prompt") {
+        const mid = payload.message_id;
+        const msg = mid ? chat.messages.find((m) => m.id === mid) : [...chat.messages].reverse().find((m) => m.role === "assistant");
+        if (!msg) throw new Error("Сообщение не найдено в открытом чате");
+        setPromptOf(msg);
+        return { did: "open_prompt", message_id: msg.id };
+      }
+      if (action === "open_sheet") {
+        const sec = payload.section || null;
+        if (sec && !["chats", "characters", "lorebooks"].includes(sec)) throw new Error("section: chats | characters | lorebooks | null");
+        setSheet(sec);
+        return { did: "open_sheet", section: sec };
+      }
+      if (action === "open_new_chat_picker") { setPickingNewChat(true); return { did: "open_new_chat_picker" }; }
+      if (action === "set_menu_mode") {
+        const mode = payload.mode === "side" ? "side" : "top";
+        setMenuMode(mode);
+        return { did: "set_menu_mode", mode };
+      }
+      if (action === "set_menu_folded") {
+        const folded = Boolean(payload.folded);
+        setMenuFolded(folded);
+        return { did: "set_menu_folded", folded };
+      }
+      if (action === "set_reading_mode") {
+        if (!chat.chat && payload.enabled) throw new Error("Режим чтения включается в открытом чате");
+        setReadingMode(Boolean(payload.enabled));
+        return { did: "set_reading_mode", enabled: Boolean(payload.enabled) };
+      }
+      if (action === "set_show_hidden_notes") {
+        chooseShowHidden(Boolean(payload.enabled));
+        return { did: "set_show_hidden_notes", enabled: Boolean(payload.enabled) };
+      }
+      if (action === "set_composer_text") {
+        const cb = getComposerBridge();
+        if (!cb) throw new Error("Поле ввода сейчас не открыто (сначала откройте чат)");
+        const prev = cb.text() || "";
+        const next = String(payload.text ?? "");
+        cb.replace([{ start: 0, end: prev.length, text: next }], next.length);
+        return { did: "set_composer_text", length: next.length };
+      }
+      if (action === "scroll_to_message") {
+        const mid = payload.message_id;
+        if (!mid) throw new Error("Укажите message_id");
+        const found = chat.messages.find((m) => m.id === mid);
+        if (!found) throw new Error("Сообщение не найдено в открытом чате");
+        showFound(found);
+        return { did: "scroll_to_message", message_id: mid };
+      }
+      throw new Error(`Неизвестное действие интерфейса: ${action}`);
+    },
+  });
   const loadMembers = () => chatId
     ? api.get(`/chats/${chatId}/members`).then((d) => setMembers(d.members.filter((m) => m.character_id))) // empty places have no card and never speak
       .catch((e) => { if (e.status !== 404) onError(e.message); })
@@ -602,9 +742,13 @@ function App() {
   };
 
   const openBranchMenu = async (message, anchor, currentNextId) => {
+    if (anchor.getAttribute("aria-expanded") === "true") { closeMenu(); return; }
     try {
       const { branches } = await chat.branches(message.id);
-      if (!branches || !branches.length) return;
+      if (!branches || !branches.length) {
+        chat.clearBranchCount(message.id);
+        return;
+      }
       openMenu(anchor, branches.map((b, i) => {
         const active = b.id === currentNextId;
         const preview = (b.content || "").replace(/\s+/g, " ").trim().slice(0, 60) || "Пустое сообщение";
@@ -894,6 +1038,16 @@ function App() {
               layoutKey=${`${chatView}|${reading ? "read" : ""}|${settings.chat_density || ""}|${settings.chat_font_size || ""}`}
               stickTo=${(chat.messages.find((m) => m.pending) || {}).vkey || null}
               status=${chat.starting ? "Собираю запрос…" : ""} />
+            ${chat.lastError && html`<div class="error-banner" data-slot="error-banner" role="alert">
+              <${Icon} name="triangle-alert" />
+              <span class="error-banner-text">${chat.lastError.message}</span>
+              ${chat.lastError.promptId && html`<button type="button" class="error-banner-action"
+                data-slot="error-banner-prompt"
+                onClick=${() => setPromptOf({ promptId: chat.lastError.promptId, error: chat.lastError.message })}>
+                Что видела модель
+              </button>`}
+              <${IconButton} icon="x" label="Закрыть ошибку" onClick=${chat.clearError} />
+            </div>`}
             <div class="chat-actions" data-slot="chat-actions">
               ${(() => {
                 // Who writes now: one row of one-shot buttons, no remembered mode (owner, 2026-11-22, UI_MAP §9а-13).
@@ -909,18 +1063,42 @@ function App() {
               })()}
               ${cast.length > 1 && html`<button data-slot="talk-button" disabled=${chat.running} onClick=${() => { setBranchNotice(null); chat.talk(); }}
                 title="Персонажи отвечают друг другу сами, пока не наберётся предел из «Кто говорит» или пока вы не нажмёте «Стоп»">Пусть поговорят</button>`}
-              <div class="speakers" data-slot="speakers" role="group" aria-label="Кто напишет следующее сообщение">
-                <span class="muted">Ответит:</span>
-                ${cast.map((m) => html`<button key=${m.character_id} class=${m.muted ? "muted-member" : ""}
-                  disabled=${chat.running} onClick=${() => { setBranchNotice(null); chat.continue("assistant", m.character_id); }}
-                  title=${`Пусть ответит ${m.name}` + (m.muted ? " (молчит, но ответит, раз просите)" : "")}>
-                  ${m.has_avatar && html`<img class="speaker-avatar" src=${`/api/characters/${m.character_id}/avatar`} alt="" />`}
-                  ${m.name}</button>`)}
-                <button data-slot="narrator-button" disabled=${chat.running} onClick=${() => { setBranchNotice(null); chat.continue("system"); }}
-                  title="Модель напишет сообщение от рассказчика (роль «Система»), не от персонажа">Рассказчик</button>
-                <button data-slot="impersonate-button" disabled=${chat.running} onClick=${() => { setBranchNotice(null); chat.continue("user"); }}
-                  title="Модель напишет следующую реплику за вас (impersonate в SillyTavern)">За меня</button>
-              </div>
+              <button type="button" class="speakers-toggle" data-slot="speakers"
+                aria-haspopup="menu" aria-label="Кто напишет следующее сообщение"
+                disabled=${chat.running}
+                title="Выбрать, кто напишет следующее сообщение (персонаж, рассказчик или за вас)"
+                onClick=${(e) => {
+                  const button = e.currentTarget;
+                  if (button.getAttribute("aria-expanded") === "true") { closeMenu(); return; }
+                  openMenu(button, [
+                    ...cast.map((m) => ({
+                      avatar: m.has_avatar ? `/api/characters/${m.character_id}/avatar` : null,
+                      icon: m.has_avatar ? null : "bot",
+                      label: m.name + (m.muted ? " (молчит)" : ""),
+                      muted: m.muted,
+                      title: `Пусть ответит ${m.name}` + (m.muted ? " (молчит, но ответит, раз просите)" : ""),
+                      onClick: () => { setBranchNotice(null); chat.continue("assistant", m.character_id); },
+                    })),
+                    cast.length > 0 && { divider: true },
+                    {
+                      icon: "book-open",
+                      label: "Рассказчик",
+                      slot: "narrator-button",
+                      title: "Модель напишет сообщение от рассказчика (роль «Система»), не от персонажа",
+                      onClick: () => { setBranchNotice(null); chat.continue("system"); },
+                    },
+                    {
+                      icon: "user",
+                      label: "За меня",
+                      slot: "impersonate-button",
+                      title: "Модель напишет следующую реплику за вас (impersonate в SillyTavern)",
+                      onClick: () => { setBranchNotice(null); chat.continue("user"); },
+                    },
+                  ]);
+                }}>
+                <span>Ответит</span>
+                <${Icon} name="chevron-down" size="14" />
+              </button>
               ${selecting && html`<div class="bulk-roles" role="group" aria-label="Смена ролей у нескольких сообщений">
                 <span>Отмечено: ${selected.size}</span>
                 <input value=${numbers} placeholder="Номера: 1-5, 8" aria-label="Номера сообщений"
@@ -1040,6 +1218,9 @@ function App() {
       ${editingCharacter !== undefined && html`<${CharacterEditor} characterId=${editingCharacter}
         settings=${settings} onClose=${() => setEditingCharacter(undefined)} onError=${onError}
         onSaved=${() => refresh()} />`}
+      ${editingLorebook && html`<${LorebookEditor} bookId=${editingLorebook} settings=${settings}
+        chatId=${shown ? chatId : null} onClose=${() => setEditingLorebook(null)}
+        onChanged=${() => { refresh(); window.dispatchEvent(new Event("tavern:lorebooks")); }} onError=${onError} />`}
       ${chat.pick && shown && html`<${PickVariants} messageId=${chat.pick} onError=${onError} onClose=${chat.closePick}
         onPick=${async (index) => { await chat.swipe(chat.pick, index); chat.closePick(); }} />`}
       ${showNotes && shown && html`<${Notes} chat=${chat.chat} showHidden=${showHidden}

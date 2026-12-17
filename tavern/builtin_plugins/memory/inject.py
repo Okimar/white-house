@@ -32,6 +32,19 @@ MAX_OFFERS = 40  # chapter / piece offers per reply at most (the assembler sends
 SCAN_CHARS = 4000
 STICKY_SCORE = search.MIN_SCORE  # a chapter kept only by the sticky rule ranks after everything found now
 
+# Frozen prefix snapshots so Memory++ never mutates the start of the prompt (KV-cache) until the user
+# explicitly clicks «Сбросить кэш» for the connection (or switches branches / chat members).
+_PREFIX_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+def clear_prefix_cache(connection_id: str | None = None) -> None:
+    """Drop frozen Memory++ prefix snapshots (for one connection or all)."""
+    if not connection_id:
+        _PREFIX_CACHE.clear()
+        return
+    for key in [k for k in _PREFIX_CACHE if k[4] == connection_id]:
+        _PREFIX_CACHE.pop(key, None)
+
 
 def tail(history: list[dict[str, Any]], max_context: int, percent: float, minimum: int) -> tuple[str | None, set[str]]:
     """(id of the oldest message of the live tail, ids of the tail). Walks back from the newest message, skipping
@@ -127,25 +140,65 @@ async def contribute(api: Any, cache: store.VectorCache, job: Any, pending: dict
     settings = api.settings
     history = list(job.history)
     history_ids = {m["id"] for m in history}
-    plot = store.plot_for_path(db, chat_id, history_ids)
-    if plot is not None and plot["text"].strip():
-        prompt.values["summary"] = plot["text"]  # {{summary}} in a preset, whatever the window
-    layers.contribute(api, job, history)
+    preserve_cache = bool(getattr(job, "preserve_cache", True))
+    recall_depth = max(0, int(settings.get("recall_depth", 1)))
+    dynamic_depth = recall_depth if preserve_cache else None
+    speaker_id, _ = _speaker(prompt)
     meaning_messages = int(character_tree.retrieval_settings(ctx).get("meaning_messages") or 3)
     scan = scan_texts(history, meaning_messages)
 
     allowed_placed = _allowed_placed(db, chat_id, history, prompt)
     sums = store.current_summaries(db, chat_id)
-    index_text = recall.chapter_index(allowed_placed, sums, history)
-    if index_text and settings.get("recall", True):
-        prompt.extras.append(Extra(
+
+    flags = store.member_flags(db, chat_id)
+    member_sig = (
+        tuple((m.character_id, bool(m.is_me), bool(m.primary)) for m in prompt.members),
+        tuple(sorted(k for k, v in flags.items() if v.get("no_layer"))),
+        bool(settings.get("development")),
+        bool(settings.get("now_lines")),
+        bool(settings.get("threads")),
+        bool(settings.get("quests")),
+        bool(settings.get("recall", True)),
+    )
+    conn_id = str(getattr(job, "connection_id", "") or "")
+    cache_epoch = int(getattr(job, "cache_epoch", 0) or 0)
+    prefix_key = (id(db), chat_id, speaker_id, member_sig, conn_id, cache_epoch)
+    turn_k = character_tree.turn_key(history)
+    snap = _PREFIX_CACHE.get(prefix_key) if preserve_cache else None
+    snap_valid = (
+        snap is not None
+        and (not snap["anchor_tip_id"] or snap["anchor_tip_id"] in history_ids or snap["anchor_turn_key"] == turn_k)
+    )
+
+    if snap_valid:
+        plot_text = snap["plot_text"]
+        if plot_text:
+            prompt.values["summary"] = plot_text
+        layers.apply_collected(prompt, snap["dev_extras"], snap["now_lines"])
+        if snap["index_extra"] is not None:
+            prompt.extras.append(snap["index_extra"])
+        for vow in snap["vow_extras"]:
+            prompt.extras.append(vow)
+        skip_pinned = True
+    else:
+        plot = store.plot_for_path(db, chat_id, history_ids)
+        plot_text = plot["text"].strip() if (plot is not None and plot["text"].strip()) else ""
+        if plot_text:
+            prompt.values["summary"] = plot_text  # {{summary}} in a preset, whatever the window
+        dev_extras, now_lines = layers.collect(api, job, history)
+        layers.apply_collected(prompt, dev_extras, now_lines)
+        index_text = recall.chapter_index(allowed_placed, sums, history)
+        index_extra = Extra(
             text=index_text,
             source="plugin:memory:index",
             label="Оглавление истории",
             place="memory",
             drop_rank=recall.INDEX_DROP_RANK,
             order=-2,
-        ))
+        ) if (index_text and settings.get("recall", True)) else None
+        if index_extra is not None:
+            prompt.extras.append(index_extra)
+        skip_pinned = False
 
     # Build lists of active faces & active threads visible to speaker so Active Recall can reference them
     members = {m["character_id"] for m in ctx.members.list(chat_id)}
@@ -160,7 +213,7 @@ async def contribute(api: Any, cache: store.VectorCache, job: Any, pending: dict
             others_m = [m for m in prompt.members if not m.is_me]
             primary = next((m for m in prompt.members if m.primary), others_m[0] if others_m else None)
             speakers = persona if (primary and primary.is_me) else ({primary.character_id} if primary else persona)
-        remembers_all = any(store.member_flags(db, chat_id).get(s, {}).get("remembers_all") for s in speakers)
+        remembers_all = any(flags.get(s, {}).get("remembers_all") for s in speakers)
         for row, state in threads.on_branch(db, chat_id, history_ids, quests=threads.quests_on(settings)):
             status, knows = threads.status_of(state), threads.knows_of(row, state)
             if status in ("kept", "dropped"):
@@ -169,7 +222,6 @@ async def contribute(api: Any, cache: store.VectorCache, job: Any, pending: dict
                 continue
             active_threads.append((row, state))
 
-    speaker_id, _ = _speaker(prompt)
     primary_m = next((m for m in prompt.members if m.primary), None)
     speaker_name = prompt.user_name if getattr(prompt, "impersonate", False) else (primary_m.name if primary_m else "")
     gen_kind = getattr(prompt, "generation_kind", "normal") or "normal"
@@ -184,8 +236,29 @@ async def contribute(api: Any, cache: store.VectorCache, job: Any, pending: dict
     for extra in recalled["extras"]:
         prompt.extras.append(extra)
     # When active_recall is off (`recall=False`), fall back to ranking chapters by vector/keywords even in legacy callers.
-    threads.contribute(api, cache, job, history, scan, recalled_ids=recalled["thread_ids"] if recalled["used"] else None)
-    faces.contribute(api, cache, job, history, scan, recalled_ids=recalled["face_ids"] if recalled["used"] else None)
+    vow_extras = threads.contribute(
+        api, cache, job, history, scan,
+        recalled_ids=recalled["thread_ids"] if recalled["used"] else None,
+        depth_for_dynamic=dynamic_depth,
+        skip_pinned=skip_pinned,
+    )
+    if preserve_cache and not snap_valid:
+        if len(_PREFIX_CACHE) > 128:
+            _PREFIX_CACHE.clear()
+        _PREFIX_CACHE[prefix_key] = {
+            "anchor_tip_id": history[-1]["id"] if history else "",
+            "anchor_turn_key": turn_k,
+            "plot_text": plot_text,
+            "dev_extras": list(dev_extras),
+            "now_lines": dict(now_lines),
+            "index_extra": index_extra,
+            "vow_extras": list(vow_extras),
+        }
+    faces.contribute(
+        api, cache, job, history, scan,
+        recalled_ids=recalled["face_ids"] if recalled["used"] else None,
+        depth_for_dynamic=dynamic_depth,
+    )
 
     remember: dict[str, tuple[str, str]] = {}
     generation = 0
@@ -199,15 +272,16 @@ async def contribute(api: Any, cache: store.VectorCache, job: Any, pending: dict
                 prompt.memory_reserve = budget(settings, job.max_context_tokens)
             elif not prompt.memory_reserve:
                 prompt.memory_reserve = int(settings.get("memory_tokens") or 1500)
-            generation = store.next_generation(db, chat_id)
+            tip = character_tree.turn_key(history)
+            generation = store.next_generation(db, chat_id, tip=tip)
             first: list[Offer] = []
-            if plot is not None and plot["text"].strip():
+            if plot_text:
                 first.append(Offer(2.0, -1, [Extra(
-                    text=f"[Сюжет до сих пор]\n{plot['text'].strip()}",
+                    text=f"[Сюжет до сих пор]\n{plot_text}",
                     source="plugin:memory:plot", label="Сюжет до сих пор", if_dropped=True)]))
             offers = _chapter_offers(api, cache, job, history, tail_ids, generation,
-                                     skip_chapters=recalled["chapter_ids"])
-            offers.sort(key=lambda o: (-o.score, o.order))
+                                     skip_chapters=recalled["chapter_ids"], dynamic_depth=dynamic_depth)
+            offers.sort(key=lambda o: (-round(o.score, 6), o.order))
             for offer in [*first, *offers[:MAX_OFFERS]]:
                 for extra in offer.extras:
                     extra.order = offer.order
@@ -272,7 +346,8 @@ def record_hits(api: Any, job: Any, pending: dict[str, Any]) -> None:
 
 def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[dict[str, Any]],
                     tail_ids: set[str], generation: int, *,
-                    skip_chapters: set[str] | None = None) -> list[Offer]:
+                    skip_chapters: set[str] | None = None,
+                    dynamic_depth: int | None = None) -> list[Offer]:
     ctx = api.ctx
     db = ctx.db
     chat_id = job.chat["id"]
@@ -346,6 +421,9 @@ def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[
         title = p.row["title"]
         return f"Глава {numbers[p.row['id']]}" + (f". {title}" if title else "")
 
+    dyn_place = "depth" if dynamic_depth is not None else "memory"
+    dyn_depth = dynamic_depth if dynamic_depth is not None else 0
+
     def pieces_extra(p: chapters.Placed, group: list[search.Candidate]) -> Extra | None:
         parts = [(c, _text(history, c)) for c in group]
         parts = [(c, t) for c, t in parts if t is not None]
@@ -354,7 +432,8 @@ def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[
         body = "\n".join(f"{_label(history, c.index)}: {t}" for c, t in parts)
         first, last = history[parts[0][0].index]["id"], history[parts[-1][0].index]["id"]
         return Extra(text=f"[Ранее в истории: {head(p)}]\n{body}", source=f"plugin:memory:chapter:{p.row['id']}",
-                     label=f"Ранее в истории: {head(p)} (отрывки)", covers=(first, last), group=p.row["id"])
+                     label=f"Ранее в истории: {head(p)} (отрывки)", place=dyn_place, depth=dyn_depth,
+                     covers=(first, last), group=p.row["id"])
 
     def neighbours(p: chapters.Placed, best_id: str) -> list[search.Candidate]:
         near = sorted((c for c in piece_rows if p.lo <= c.index <= p.hi), key=lambda c: (c.index, c.piece_id))
@@ -364,13 +443,14 @@ def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[
     def summary_extra(p: chapters.Placed) -> Extra:
         text = summary_of[p.row["id"]]["text"].strip()
         return Extra(text=f"[Ранее в истории: {head(p)}]\n{text}", source=f"plugin:memory:summary:{p.row['id']}",
-                     label=f"Ранее в истории: {head(p)} (пересказ)",
+                     label=f"Ранее в истории: {head(p)} (пересказ)", place=dyn_place, depth=dyn_depth,
                      covers=(history[p.lo]["id"], history[p.hi]["id"]), group=p.row["id"])
 
     def whole_extra(p: chapters.Placed) -> Extra:
         lines = [f"{m.get('name') or m['role']}: {m['content']}" for m in history[p.lo:p.hi + 1] if pieces.eligible(m)]
         return Extra(text=f"[Ранее в истории: {head(p)}]\n" + "\n".join(lines),
                      source=f"plugin:memory:whole:{p.row['id']}", label=f"Ранее в истории: {head(p)} (вся)",
+                     place=dyn_place, depth=dyn_depth,
                      covers=(history[p.lo]["id"], history[p.hi]["id"]), group=p.row["id"])
 
     def offer(p: chapters.Placed, form: str, score: float, group: list[search.Candidate]) -> Offer | None:
@@ -427,7 +507,7 @@ def _chapter_offers(api: Any, cache: store.VectorCache, job: Any, history: list[
         who = _label(history, candidate.index)
         out.append(Offer(item.score, candidate.index, [Extra(
             text=f"[Ранее в истории (отрывок), {who}]\n{text}", source=f"plugin:memory:piece:{candidate.piece_id}",
-            label=f"Ранее в истории (отрывок): {who}",
+            label=f"Ранее в истории (отрывок): {who}", place=dyn_place, depth=dyn_depth,
             covers=(history[candidate.index]["id"], history[candidate.index]["id"]))]))
     return out
 

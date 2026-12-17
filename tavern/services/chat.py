@@ -24,7 +24,7 @@ from tavern.core.prompt import DEFAULT_CHAR_NAME, estimate_tokens, substitute
 from tavern.core.runs import Run
 
 from tavern.providers.base import ChatMessage
-from tavern.providers.params import request_params, with_basics
+from tavern.providers.params import request_params, tavern_setting, with_basics
 from tavern.services import cast, character_tree, lorebooks, parallel, speakers, spending
 from tavern.services import messages as message_service
 from tavern.services import notes as note_service
@@ -613,30 +613,36 @@ def _writer(
     generator_id = chat["meta"].get("generator") or ctx.settings.get("generator")
     me = user_name(ctx, chat_id)
 
-    def archive(job: GenerationJob) -> None:
-        """Keep what the model saw for this reply version ("what the model saw" button)."""
+    def archive(job: GenerationJob, *, error: str = "") -> int | None:
+        """Keep what the model saw for this reply version ("what the model saw" button).
+        Also archived on failed requests (with `error` in meta) so the user can inspect why it failed."""
         if job.prompt is None or job.sent is None:
-            return  # a plugin generator built its own prompt
+            return None  # a plugin generator built its own prompt
         if job.sent == job.prompt.messages:
             entries = [e.as_dict() for e in job.prompt.entries]
         else:  # plugins changed the prompt: keep what was actually sent
             entries = [{"role": m.role, "text": m.content, "source": "", "label": "после плагинов",
                         "kind": "plugin", "msg": i} for i, m in enumerate(job.sent)]
-        meta = {
+        meta: dict[str, Any] = {
             "preset_id": preset["id"], "preset_name": preset["name"],
             "connection_id": connection["id"], "connection_name": connection["name"],
             "model": connection["model"], "params": model_defaults,
             "tokens": job.prompt.tokens, "dropped": job.prompt.dropped,
             "max_context_tokens": window, "response_reserve": reserve, "token_ratio": factor,
         }
+        if error:
+            meta["error"] = error
+        record_id: int | None = None
         try:
-            ctx.prompt_log.record(chat_id, reply["id"], swipe_idx, entries, meta)
+            record_id = ctx.prompt_log.record(chat_id, reply["id"], swipe_idx, entries, meta)
         except Exception:  # noqa: BLE001 - the reply itself is saved; the archive is secondary
             log.exception("Could not archive the prompt of message %s", reply["id"])
-        try:
-            note_service.record_placed(ctx, chat_id, job.prompt.placed)
-        except Exception:  # noqa: BLE001 - same: the reply is saved, a note mark is secondary
-            log.exception("Could not attach the notes of message %s", reply["id"])
+        if not error:
+            try:
+                note_service.record_placed(ctx, chat_id, job.prompt.placed)
+            except Exception:  # noqa: BLE001 - same: the reply is saved, a note mark is secondary
+                log.exception("Could not attach the notes of message %s", reply["id"])
+        return record_id
 
     def discard() -> None:
         """Remove the empty placeholder so a failed or stopped generation leaves no blank reply."""
@@ -653,15 +659,15 @@ def _writer(
         except NotFound:
             return None
 
-    def settle(text: str) -> bool:
-        """Persist what was written. Returns False when the text was empty and got discarded."""
+    def settle(text: str, *, has_reasoning: bool = False) -> bool:
+        """Persist what was written (text and/or reasoning). Returns False when both were empty and discarded."""
         if continuing:  # only the new part goes through the saving rules: the old text already did
-            if not text.strip():
-                return False
-            text, _ = regex_service.stored(ctx, chat_id, text, reply["role"])
-            ctx.chats.set_content(reply["id"], continued_text(
-                old_text, preset["data"]["prompts"].get("continue_postfix", " "), text, mid_word=True), swipe_idx=swipe_idx)
-            return True
+            if text.strip():
+                text, _ = regex_service.stored(ctx, chat_id, text, reply["role"])
+                ctx.chats.set_content(reply["id"], continued_text(
+                    old_text, preset["data"]["prompts"].get("continue_postfix", " "), text, mid_word=True), swipe_idx=swipe_idx)
+                return True
+            return has_reasoning
         if text.strip():
             # Regex rules for the saved text (stage 11): once, here; the text before them is kept for «вернуть».
             text, original = regex_service.stored(ctx, chat_id, text, reply["role"])
@@ -669,15 +675,19 @@ def _writer(
             if original is not None:
                 ctx.chats.update_swipe_meta(reply["id"], swipe_idx, {"regex_before": original})
             return True
+        if has_reasoning:
+            # Stopped or disconnected while the model was still in its reasoning block: keep the message & reasoning.
+            return True
         if not keep_empty:
             discard()
         return False
 
-    def report_failure(error: dict[str, Any]) -> None:
+    def report_failure(error: dict[str, Any], *, prompt_id: int | None = None) -> None:
+        extra: dict[str, Any] = {"prompt_id": prompt_id} if prompt_id is not None else {}
         if final:
-            run_ref[0].emit("error", error=error, message=snapshot())
+            run_ref[0].emit("error", error=error, message=snapshot(), **extra)
         else:
-            run_ref[0].emit("reply_error", id=reply["id"], error=error)
+            run_ref[0].emit("reply_error", id=reply["id"], error=error, message=snapshot(), **extra)
 
     run_ref: list[Run] = []
 
@@ -692,22 +702,26 @@ def _writer(
         tally = spending.Tally()  # what the shown version cost (the race winner's in "first" mode)
         tallies: dict[str, spending.Tally] = {}
 
-        def finish(text: str) -> bool:
-            saved = settle(text)
-            if saved and job is not None:
-                extra_meta: dict[str, Any] = dict(job.meta)  # a plugin writer's own data first: core keys win
-                if job.reasoning:
-                    extra_meta["reasoning"] = "".join(job.reasoning)
-                via = via_line(via_label, getattr(provider, "used", ""), _label(connection))
-                if via:
-                    extra_meta["via"] = via
-                spent = tallies.get(via_label, tally)
-                if spent.requests:
-                    extra_meta["usage"] = spent.as_meta()
-                if extra_meta:
-                    ctx.chats.update_swipe_meta(reply["id"], swipe_idx, extra_meta)
-                archive(job)
-            return saved
+        def finish(text: str, *, error_text: str = "") -> tuple[bool, int | None]:
+            reasoning_text = "".join(job.reasoning) if job is not None and job.reasoning else ""
+            has_reasoning = bool(reasoning_text.strip())
+            saved = settle(text, has_reasoning=has_reasoning)
+            prompt_id: int | None = None
+            if job is not None:
+                if saved:
+                    extra_meta: dict[str, Any] = dict(job.meta)  # a plugin writer's own data first: core keys win
+                    if has_reasoning:
+                        extra_meta["reasoning"] = reasoning_text
+                    via = via_line(via_label, getattr(provider, "used", ""), _label(connection))
+                    if via:
+                        extra_meta["via"] = via
+                    spent = tallies.get(via_label, tally)
+                    if spent.requests:
+                        extra_meta["usage"] = spent.as_meta()
+                    if extra_meta:
+                        ctx.chats.update_swipe_meta(reply["id"], swipe_idx, extra_meta)
+                prompt_id = archive(job, error=error_text)
+            return saved, prompt_id
 
         try:
             llm = LLMClient(provider, model=connection["model"], budget=run.budget, trace=run.trace,
@@ -798,7 +812,10 @@ def _writer(
             job = GenerationJob(ctx=ctx, chat=chat, card=character["data"] if character else None,
                                 history=history, user_name=me, llm=llm, run=run,
                                 max_context_tokens=prompt_budget, instruction=instruction,
-                                prompt_input=prompt_input, message_id=reply["id"])
+                                prompt_input=prompt_input, message_id=reply["id"],
+                                connection_id=connection["id"],
+                                cache_epoch=int((ctx.settings.get("cache_epochs") or {}).get(connection["id"], 0)),
+                                preserve_cache=bool(tavern_setting(connection["params"], "preserve_cache")))
             job.meaning = found_meaning
             # <thinking> written in the reply goes to «Размышление»; «Дописать» keeps a leading space (a new word)
             job.params["split_thinking"] = "keep_lead" if continuing else True
@@ -864,8 +881,9 @@ def _writer(
                 failed = [{"label": r.label, "error": r.error} for r in results if r.error]
                 if failed:
                     run.emit("variants_failed", failed=failed)
-            if not finish(text):
-                report_failure({"code": "empty_reply", "message": "The model returned an empty reply"})
+            saved, prompt_id = finish(text, error_text="" if (text.strip() or (job and job.reasoning)) else "The model returned an empty reply")
+            if not saved:
+                report_failure({"code": "empty_reply", "message": "The model returned an empty reply"}, prompt_id=prompt_id)
                 return None
             message = snapshot()
             if final:
@@ -883,8 +901,9 @@ def _writer(
         except Exception as exc:  # noqa: BLE001 - reported to the client below
             if not isinstance(exc, TavernError):
                 log.exception("Generation failed in chat %s", chat_id)
-            saved = finish("".join(parts))
-            report_failure(_error_dict(exc))
+            err = _error_dict(exc)
+            saved, prompt_id = finish("".join(parts), error_text=err["message"])
+            report_failure(err, prompt_id=prompt_id)
             await ctx.events.emit("generation.failed", chat_id=chat_id, error=exc)
             return snapshot() if saved and not final else None
         finally:
@@ -1001,7 +1020,10 @@ def _arrange(
 ) -> list[dict[str, Any]]:
     """Order the replies of a round ("finished" / "list") or join them ("one"); drop empty ones."""
     by_id = {i: ctx.chats.get_message(i) for i in ids}
-    kept = [i for i in ids if by_id[i]["content"].strip()]
+    kept = [
+        i for i in ids
+        if by_id[i]["content"].strip() or ((by_id[i].get("swipe_meta") or {}).get("reasoning") or "").strip()
+    ]
     order = [i for i in finished if i in kept] + [i for i in kept if i not in finished] if together == "finished" else kept
     drop = [i for i in ids if i not in kept]
     if together == "one" and len(order) > 1:

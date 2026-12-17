@@ -7,12 +7,13 @@ import { notify } from "./notify.js";
 import { dropPending, makePending, settle, upsertById } from "./pending.js";
 
 const PAGE = 50;
-const EMPTY = { chat: null, messages: [], hasMore: false, running: false };
+const EMPTY = { chat: null, messages: [], hasMore: false, running: false, lastError: null };
 
 const upsert = upsertById;
 
-function bumpParent(prev, next, msg) {
-  if (!msg || msg.hidden || !msg.parent_id || prev.some((m) => m.id === msg.id)) return next;
+function bumpParent(prev, next, msg, force = false) {
+  if (!msg || msg.hidden || !msg.parent_id) return next;
+  if (!force && prev.some((m) => m.id === msg.id)) return next;
   return next.map((m) => (m.id === msg.parent_id ? { ...m, branch_count: (m.branch_count || 0) + 1 } : m));
 }
 
@@ -36,6 +37,7 @@ export function useChat(chatId, onError) {
   const follow = useCallback((runId) => {
     stopFollowing();
     const buffers = {}; // id -> { text, thinking } not drawn yet
+    const startedNew = new Set(); // placeholder reply ids whose parent branch_count has not been bumped yet
     let scheduled = false;
     let replyId = null; // the reply of the last "start": events without an id belong to it
     // Deltas arrive faster than the screen refreshes: batch them into one render per frame.
@@ -56,25 +58,32 @@ export function useChat(chatId, onError) {
       delete buffers[id];
       setStreams((s) => { const { [id]: _, ...rest } = s; return rest; });
     };
+    const commitSaved = (prevMessages, nextMessages, msg) => {
+      const wasPlaceholder = startedNew.delete(msg.id);
+      return bumpParent(prevMessages, nextMessages, msg, wasPlaceholder);
+    };
     const finish = (event) => {
       for (const id of Object.keys(buffers)) delete buffers[id];
       setStreams({});
       closeRef.current = null;
+      const errInfo = event.type === "error"
+        ? { message: event.error.message, promptId: event.prompt_id || null }
+        : null;
       if (event.reload) {
-        // A turn of several replies: a round may have reordered or joined them on the server.
-        setState((s) => ({ ...s, running: false, starting: false }));
+        // A turn of several replies, or a dropped SSE stream: reload so any saved partial reply/reasoning appears.
+        setState((s) => ({ ...s, running: false, starting: false, ...(errInfo ? { lastError: errInfo } : {}) }));
         if (reloadRef.current) reloadRef.current().catch((e) => onError(e.message));
       } else {
-        setState((s) => ({
-          ...s,
-          running: false,
-          starting: false,
-          messages: event.message
-            ? bumpParent(s.messages, upsert(dropPending(s.messages), event.message), event.message)
-            : dropPending(s.messages).filter((m) => m.id !== replyId),
-        }));
+        setState((s) => {
+          const cleaned = dropPending(s.messages);
+          const messages = event.message
+            ? commitSaved(s.messages, upsert(cleaned, event.message), event.message)
+            : cleaned.filter((m) => m.id !== replyId);
+          return { ...s, running: false, starting: false, messages, ...(errInfo ? { lastError: errInfo } : {}) };
+        });
       }
-      if (event.type === "error") onError(event.error.message);
+      startedNew.clear();
+      if (errInfo) onError(errInfo.message, errInfo.promptId);
       spendingChanged();
       // Parallel requests in "pick" mode: show every version side by side to choose one.
       if (event.type === "done" && event.pick && event.message) setState((s) => ({ ...s, pick: event.message.id }));
@@ -89,7 +98,10 @@ export function useChat(chatId, onError) {
         setState((s) => {
           let messages = s.messages;
           if (event.user_message) messages = bumpParent(messages, settle(messages, event.user_message), event.user_message);
-          return { ...s, running: true, starting: false, messages: bumpParent(messages, upsert(messages, event.message), event.message) };
+          // Do not bump the parent's branch_count until this reply is actually saved;
+          // otherwise a failed or empty generation leaves a ghost "1" branch badge on the user's message.
+          if (!messages.some((m) => m.id === event.message.id)) startedNew.add(event.message.id);
+          return { ...s, running: true, starting: false, messages: upsert(messages, event.message) };
         });
       } else if (event.type === "delta" || event.type === "reasoning") {
         const b = (buffers[event.id || replyId] ||= { text: "", thinking: "" });
@@ -101,10 +113,19 @@ export function useChat(chatId, onError) {
         }
       } else if (event.type === "reply_done") {
         drop(event.message.id);
-        setState((s) => ({ ...s, messages: bumpParent(s.messages, upsert(s.messages, event.message), event.message) }));
+        setState((s) => ({ ...s, messages: commitSaved(s.messages, upsert(s.messages, event.message), event.message) }));
       } else if (event.type === "reply_error") {
         drop(event.id);
-        onError(event.error.message);
+        const errInfo = { message: event.error.message, promptId: event.prompt_id || null };
+        setState((s) => ({
+          ...s,
+          lastError: errInfo,
+          messages: event.message
+            ? commitSaved(s.messages, upsert(s.messages, event.message), event.message)
+            : s.messages.filter((m) => m.id !== event.id),
+        }));
+        startedNew.delete(event.id);
+        onError(errInfo.message, errInfo.promptId);
       } else if (event.type === "spend_warning") {
         notify(event.text, "info");
       } else if (event.type === "meaning_failed") {
@@ -143,7 +164,7 @@ export function useChat(chatId, onError) {
   // first event. The server builds the prompt first (lore, meaning search, rules): seconds on a tablet, and with
   // nothing on screen the person tapped again and got «already running» (owner, 2026-11-22).
   const starting = (promise) => {
-    setState((s) => ({ ...s, running: true, starting: true }));
+    setState((s) => ({ ...s, running: true, starting: true, lastError: null }));
     return guard(promise).then((result) => {
       if (result === false) setState((s) => ({ ...s, running: false, starting: false }));
       return result;
@@ -184,7 +205,7 @@ export function useChat(chatId, onError) {
     send: async (text, replyRole = "assistant", images = [], author = "") => {
       const temp = makePending(stateRef.current.messages, { text, images, name: author });
       const sentIn = chatId;
-      setState((s) => ({ ...s, messages: [...s.messages, temp], running: true, starting: true }));
+      setState((s) => ({ ...s, messages: [...s.messages, temp], running: true, starting: true, lastError: null }));
       const result = await guard(api.post(`/chats/${chatId}/send`,
         { text, reply_role: replyRole, images }).then((r) => {
         if (chatRef.current !== sentIn) return undefined; // another chat is open now: its page reattaches to the run
@@ -207,6 +228,11 @@ export function useChat(chatId, onError) {
     // «Дописать»: the model goes on with the last message (SillyTavern's continue)
     continueMessage: () => starting(api.post(`/chats/${chatId}/continue-message`).then((r) => follow(r.run_id))),
     stop: () => guard(api.post(`/chats/${chatId}/stop`)),
+    clearError: () => setState((s) => ({ ...s, lastError: null })),
+    clearBranchCount: (messageId) => setState((s) => ({
+      ...s,
+      messages: s.messages.map((m) => (m.id === messageId ? { ...m, branch_count: 0 } : m)),
+    })),
     closePick: () => setState((s) => ({ ...s, pick: null })),
     search: (query) => api.get(`/chats/${chatId}/search?q=${encodeURIComponent(query)}`),
     branches: (messageId) => api.get(`/messages/${messageId}/branches`),

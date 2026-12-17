@@ -366,3 +366,72 @@ async def test_a_chat_keeps_its_own_model_of_the_connection(client, ctx, fake_ll
         assert fake_llm.requests[-1]["model"] == expected
     await client.put(f"/api/chats/{one}/meta", json={"model": ""})  # back to the connection's own
     assert "models" not in ctx.chats.get_chat(one)["meta"]
+
+
+async def test_provider_error_archives_prompt_for_inspection(client, ctx, fake_llm, setup):
+    chat_id = setup["chat"]["id"]
+    fake_llm.fail_next(502, "Provider returned 502: content safety filters")
+    run_id = await send(client, chat_id, text="inspect my failed prompt")
+    await finish(ctx, run_id)
+
+    error = [e for e in await run_events(client, run_id) if e["type"] == "error"][0]
+    prompt_id = error.get("prompt_id")
+    assert isinstance(prompt_id, int) and prompt_id > 0
+
+    record = await client.get(f"/api/prompt-records/{prompt_id}")
+    assert record.status_code == 200, record.text
+    data = record.json()
+    assert "502" in data["meta"]["error"]
+    assert any("inspect my failed prompt" in e["text"] for e in data["entries"])
+
+    counted = await client.post(f"/api/prompt-records/{prompt_id}/count")
+    assert counted.status_code == 200, counted.text
+    assert counted.json()["tokens"] > 0
+
+
+async def test_stop_during_reasoning_only_keeps_message_and_reasoning(client, ctx, live_llm, live_setup):
+    live_llm.chunk_delay = 0.04
+    live_llm.queue("<thinking>" + " ".join(f"thought{i}" for i in range(60)) + "</thinking>\n\nFinal text.")
+    chat_id = live_setup["chat"]["id"]
+    run_id = await send(client, chat_id, text="think slowly")
+    run = ctx.runs.get(run_id)
+    for _ in range(200):
+        if sum(e["type"] == "reasoning" for e in run.events) >= 3:
+            break
+        await asyncio.sleep(0.01)
+    assert not any(e["type"] == "delta" for e in run.events)
+    assert (await client.post(f"/api/chats/{chat_id}/stop")).json() == {"stopped": True}
+    await finish(ctx, run_id)
+
+    assert run.events[-1]["type"] == "stopped"
+    assert run.events[-1]["message"] is not None
+    reply = (await messages(client, chat_id))[-1]
+    assert reply["role"] == "assistant"
+    assert reply["content"] == ""
+    assert "thought0" in reply["swipe_meta"].get("reasoning", "")
+
+
+async def test_midstream_disconnect_during_native_reasoning_keeps_reasoning(client, ctx, setup, monkeypatch):
+    from tavern.providers.base import ProviderError, StreamEvent
+
+    class _DroppingReasoningProvider:
+        async def stream(self, request):
+            yield StreamEvent("reasoning", text="deep thought part 1. ")
+            yield StreamEvent("reasoning", text="deep thought part 2.")
+            raise ProviderError("connection dropped mid-thought", reason="network")
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(ctx.providers, "create", lambda conn: _DroppingReasoningProvider())
+    chat_id = setup["chat"]["id"]
+    run_id = await send(client, chat_id, text="disconnect while thinking")
+    await finish(ctx, run_id)
+
+    error = [e for e in await run_events(client, run_id) if e["type"] == "error"][0]
+    assert error["message"] is not None
+    assert isinstance(error.get("prompt_id"), int)
+    reply = (await messages(client, chat_id))[-1]
+    assert reply["role"] == "assistant"
+    assert reply["content"] == ""
+    assert reply["swipe_meta"]["reasoning"] == "deep thought part 1. deep thought part 2."

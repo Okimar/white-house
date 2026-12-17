@@ -376,6 +376,7 @@ async def select_for_chat(
     if meaning is None:
         meaning = (await character_tree.meaning_search(
             ctx, blocks, character_tree.meaning_texts(retrieval, history_))).scores
+    tip = character_tree.turn_key(history_)
     selection = select_blocks(
         with_latin_whole(_with_key_macros(blocks, char=char, user=user), bool(lore["whole_words"])),
         owner_name="", scan_text=scan_text,
@@ -387,6 +388,7 @@ async def select_for_chat(
         sources=scan_sources(members), kind=kind, clock=clock, group_scoring=bool(lore["group_scoring"]),
         tiers=tiers, min_found=int(lore["min_activations"]), scan_depth=depth,
         min_depth_max=int(lore["min_depth_max"]),
+        rng=character_tree.turn_rng(chat["id"], tip, "lore"),
     )
     from_st = {b["id"] for b in blocks if is_from_st(b)}
 

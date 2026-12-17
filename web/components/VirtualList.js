@@ -148,9 +148,13 @@ export function VirtualList({ items, renderItem, onReachTop, resetKey, jumpTo, s
     const el = box.current;
     if (!el) return;
     if (jump.current && Date.now() > jump.current.until) jump.current = null;
-    // Never write scrollTop while the finger (or its inertia) owns the scroll: the browser drops the touch and the
-    // list "sticks". onScroll keeps the anchor fresh meanwhile; the position is corrected after the finger lets go.
-    if (userScrolling() && !jump.current) return;
+    // Never write scrollTop while the finger (or its inertia) owns the scroll, or while an inline
+    // message editor is open inside the list (writing scrollTop on keystrokes/resizes shakes the screen).
+    const editingInline = Boolean(el.querySelector(".msg-edit-wrap"));
+    if ((userScrolling() || editingInline) && !jump.current) {
+      if (editingInline) anchor.current = captureAnchor(el.scrollTop);
+      return;
+    }
     const jumpIndex = jump.current ? items.findIndex((i) => i.id === jump.current.id) : -1;
     if (jumpIndex >= 0) {
       stuck.current = false;

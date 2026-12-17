@@ -141,7 +141,7 @@ def score(candidates: list[Candidate], vectors: dict[str, tuple[str, array]], qu
         total = combine(vec, kw)
         if total >= MIN_SCORE:
             out.append(Scored(candidate, total, vec, kw))
-    out.sort(key=lambda s: (-s.score, s.candidate.index))
+    out.sort(key=lambda s: (-round(s.score, 6), s.candidate.index, s.candidate.piece_id))
     return out
 
 

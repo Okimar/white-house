@@ -19,8 +19,10 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -888,17 +890,30 @@ async def meaning_search(ctx: AppContext, blocks: list[dict[str, Any]],
     fresh = _fresh_vectors(ctx, blocks, model)
     if not fresh and not wanted:
         return Meaning()
-    provider = ctx.providers.create(connection)
-    try:
-        query_vectors = await provider.embed(texts, model=model)
-        spending.record_call(ctx, connection, "vectors", model=model, tokens=sum(estimate_tokens(t) for t in texts))
-    except ProviderError as exc:
-        log.warning("Meaning search skipped: the embedding connection failed", exc_info=True)
-        return Meaning(error=_failure_text(exc))
-    finally:
-        await provider.aclose()
-    if len(query_vectors) != len(texts):
-        return Meaning(error="Поиск по смыслу не сработал: сервис вернул не все векторы. Ответ без него.")
+    cache = getattr(ctx, "_query_embed_cache", None)
+    if cache is None:
+        cache = OrderedDict()
+        setattr(ctx, "_query_embed_cache", cache)
+    cache_key = (connection["id"], model, tuple(texts))
+    cached_vectors = cache.get(cache_key)
+    if cached_vectors is not None:
+        cache.move_to_end(cache_key)
+        query_vectors = cached_vectors
+    else:
+        provider = ctx.providers.create(connection)
+        try:
+            query_vectors = await provider.embed(texts, model=model)
+            spending.record_call(ctx, connection, "vectors", model=model, tokens=sum(estimate_tokens(t) for t in texts))
+        except ProviderError as exc:
+            log.warning("Meaning search skipped: the embedding connection failed", exc_info=True)
+            return Meaning(error=_failure_text(exc))
+        finally:
+            await provider.aclose()
+        if len(query_vectors) != len(texts):
+            return Meaning(error="Поиск по смыслу не сработал: сервис вернул не все векторы. Ответ без него.")
+        cache[cache_key] = [list(v) for v in query_vectors]
+        while len(cache) > 64:
+            cache.popitem(last=False)
     settings = retrieval_settings(ctx)
     scores = {block_id: max(cosine(q, vector) for q in query_vectors) for block_id, vector in fresh.items()}
     return Meaning(best_by_meaning(scores, float(settings["threshold"]), int(settings["meaning_max"])),
@@ -906,6 +921,24 @@ async def meaning_search(ctx: AppContext, blocks: list[dict[str, Any]],
 
 
 # --- choosing blocks for a reply --------------------------------------------------------------
+
+
+def turn_key(history_: list[dict[str, Any]]) -> str:
+    """Stable fingerprint of the current history tip so identical retries, regenerates, or
+    delete-and-resend of the exact same message stay on the same turn."""
+    visible = [m for m in history_ if not m.get("exclude_from_prompt")]
+    if not visible:
+        return "0::"
+    last = visible[-1]
+    parent = visible[-2]["id"] if len(visible) >= 2 else (last.get("parent_id") or "")
+    digest = hashlib.sha1((last.get("content") or "").encode("utf-8")).hexdigest()[:12]
+    return f"{len(visible)}:{parent}:{digest}"
+
+
+def turn_rng(chat_id: str, tip: str, salt: str = "") -> random.Random:
+    """Deterministic RNG per (chat, history tip, scope) so chance/group rolls repeat identically on retries."""
+    seed = hashlib.sha256(f"{chat_id}|{tip}|{salt}".encode("utf-8")).digest()
+    return random.Random(int.from_bytes(seed[:8], "big"))
 
 
 async def select_for_chat(
@@ -917,10 +950,15 @@ async def select_for_chat(
     settings = retrieval_settings(ctx)
     visible = [m for m in history if not m.get("exclude_from_prompt")]
     scan_text = "\n".join(m["content"] for m in visible[-int(settings["scan_messages"]):])
+    tip = turn_key(history)
     meta = dict(ctx.chats.get_chat(chat["id"])["meta"])
-    generation = int(meta.get("generation", 0)) + 1
-    meta["generation"] = generation
-    ctx.chats.update_meta(chat["id"], meta)
+    if meta.get("generation_tip") == tip and int(meta.get("generation", 0)) > 0:
+        generation = int(meta["generation"])
+    else:
+        generation = int(meta.get("generation", 0)) + 1
+        meta["generation"] = generation
+        meta["generation_tip"] = tip
+        ctx.chats.update_meta(chat["id"], meta)
 
     hits, missed = ctx.blocks.hits(chat["id"])
     all_blocks = ctx.blocks.for_owners([m.character_id for m in members])
@@ -943,6 +981,7 @@ async def select_for_chat(
             budget_tokens=int(settings["budget_tokens"]), meaning=scores, threshold=float(settings["threshold"]),
             missed=missed, links=links, scan_messages=[m["content"] for m in visible],
             present={m.character_id for m in members},
+            rng=turn_rng(chat["id"], tip, f"char:{member.character_id}"),
         )
         result[member.character_id] = selection.found
         fresh.extend(selection.fresh_hits)

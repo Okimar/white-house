@@ -168,14 +168,28 @@ def _record_for(request: Request) -> dict[str, Any]:
     return ctx.prompt_log.get(record_id)
 
 
+def _record_by_id(request: Request) -> dict[str, Any]:
+    ctx = ctx_of(request)
+    try:
+        record_id = int(request.path_params["id"])
+    except ValueError:
+        raise BadRequest("Prompt record id must be a number") from None
+    record = ctx.prompt_log.get(record_id)
+    if not record:
+        raise NotFound("No saved prompt with this id", code="no_prompt")
+    return record
+
+
 async def message_prompt(request: Request) -> JSONResponse:
     return JSONResponse(_record_for(request))
 
 
-async def count_prompt_tokens(request: Request) -> JSONResponse:
-    """Exact prompt size as the model counts it: a 1-token request that reports usage."""
-    ctx = ctx_of(request)
-    record = _record_for(request)
+async def prompt_record(request: Request) -> JSONResponse:
+    """Read an archived prompt directly by its record id (including failed requests that produced no message)."""
+    return JSONResponse(_record_by_id(request))
+
+
+async def _count_record(ctx: Any, record: dict[str, Any]) -> JSONResponse:
     connection = None
     connection_id = record["meta"].get("connection_id")
     if connection_id:
@@ -204,6 +218,16 @@ async def count_prompt_tokens(request: Request) -> JSONResponse:
     return JSONResponse({"tokens": result.usage.prompt_tokens, "model": connection["model"]})
 
 
+async def count_prompt_tokens(request: Request) -> JSONResponse:
+    """Exact prompt size as the model counts it: a 1-token request that reports usage."""
+    return await _count_record(ctx_of(request), _record_for(request))
+
+
+async def count_record_tokens(request: Request) -> JSONResponse:
+    """Exact prompt size for an archived prompt record by id."""
+    return await _count_record(ctx_of(request), _record_by_id(request))
+
+
 async def source_versions(request: Request) -> JSONResponse:
     """Every text one source was sent with (read-only history of a block, card or message)."""
     source = request.query_params.get("source", "").strip()
@@ -229,5 +253,7 @@ routes = [
     Route("/presets/{id}/export", export_preset, methods=["GET"]),
     Route("/messages/{id}/prompt", message_prompt, methods=["GET"]),
     Route("/messages/{id}/prompt/count", count_prompt_tokens, methods=["POST"]),
+    Route("/prompt-records/{id}", prompt_record, methods=["GET"]),
+    Route("/prompt-records/{id}/count", count_record_tokens, methods=["POST"]),
     Route("/prompt/versions", source_versions, methods=["GET"]),
 ]

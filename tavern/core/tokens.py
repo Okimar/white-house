@@ -44,6 +44,8 @@ SPACES = 4  # a long run of spaces (indentation): one token per four; a single s
 RATIO_KEY = "token_ratio"  # settings: {"<connection id>|<model>": ratio}
 RATIO_MIN, RATIO_MAX = 0.5, 3.0
 LEARN_RATE = 0.3  # weight of the newest reply in the running ratio
+# Ignore <3% reply-to-reply tokenizer noise once calibrated so prompt_budget does not oscillate between retries/turns.
+RATIO_DEADBAND = 0.03
 # Shorter prompts say too little. Kept low on purpose: with a high ratio and a small window every prompt is small,
 # and a higher floor would never let a wrong ratio come down. The service's few tokens per message for the roles
 # stay inside the ratio: the budget then errs on the safe side (a little less room, never an overflow).
@@ -114,6 +116,8 @@ def learn(old: float | None, estimated: int, real: int) -> float | None:
     seen = min(RATIO_MAX, max(RATIO_MIN, real / estimated))
     if old is None:
         return round(seen, 4)
+    if abs(seen - old) / max(old, 1e-6) < RATIO_DEADBAND:
+        return old
     return round(old + LEARN_RATE * (seen - old), 4)
 
 

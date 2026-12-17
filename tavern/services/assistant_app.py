@@ -25,7 +25,7 @@ from typing import Any
 import httpx
 
 from tavern.errors import NotFound
-from tavern.services import assistant_screenshots, assistant_tools
+from tavern.services import assistant_screenshots, assistant_tools, assistant_ui
 from tavern.services.assistant_tools import Env, Outcome, Tool, ToolError
 from tavern.storage import snapshot
 from tavern.storage.changelog import Recorder
@@ -63,16 +63,27 @@ HINTS = {
     "DELETE /characters/{id}": "delete a character with its bubbles",
     "GET /chats": "?character_id=&limit= — chats, newest first",
     "POST /chats": "{character_id?} — a new chat (its greeting included)",
-    "GET /chats/{id}": "the chat: title, meta (connection_id, preset_id, generator), members, speakers",
+    "GET /chats/{id}": "the chat: title, meta (connection_id, preset_id, generator, model, chat_view), members, speakers",
     "PUT /chats/{id}": "{title} — rename",
     "DELETE /chats/{id}": "delete the chat",
+    "PUT /chats/{id}/meta": "{connection_id?, model?, preset_id?, generator?, chat_view?: 'bubbles'|'document'|''}",
+    "PUT /chats/{id}/speakers": "{order?, others?, max_turns?} — who speaks in multi-character chats",
     "GET /chats/{id}/messages": "?limit=&before_depth= — prefer read_chat",
+    "POST /chats/{id}/messages": "{role: 'user'|'assistant'|'system', content, name?} — save a message without generating",
+    "POST /chats/{id}/send": "{text, reply_role?, images?, speaker?} — send a user message and start model reply",
+    "POST /chats/{id}/continue": "{role?: 'assistant'|'system'|'user', speaker?: char_id} — ask model/character/narrator to write next",
+    "POST /chats/{id}/continue-message": "«Дописать»: continue the last assistant message",
+    "POST /chats/{id}/talk": "{count?} — «Пусть поговорят»",
+    "PUT /chats/{id}/roles": "{role: 'user'|'assistant'|'system', ids?: [...], numbers?: '1-5, 8', all?: bool}",
     "GET /chats/{id}/history": "the chat's message tree (branches)",
     "GET /chats/{id}/search": "?q= — messages containing the words",
     "POST /chats/{id}/branch": "{leaf_id, exact?} — switch to the branch through that message; exact: stop at it, "
                                "so the next message starts a new branch there (the old one stays)",
     "GET /messages/{id}/branches": "the other continuations after this message",
+    "PUT /messages/{id}": "{content?, exclude_from_prompt?: bool} — edit message text or hide/unhide it from the model",
     "PUT /messages/{id}/swipe": "{index} — show another version of the message",
+    "GET /messages/{id}/swipes": "all swipe versions of a message",
+    "DELETE /messages/{id}/swipes/{index}": "delete one swipe version of a message",
     "DELETE /messages/{id}": "delete only this message (all its versions); the later ones stay and move up",
     "GET /messages/{id}/prompt": "what the model saw before writing this message (the 👁 window): every "
                                  "part of the prompt with where it came from (card, bubbles, lorebook, notes)",
@@ -89,8 +100,9 @@ HINTS = {
                                                        "place (settings stay, its messages move to the new one); "
                                                        "the key may be an empty place (`empty: true`, no character)",
     "GET /settings": "the app settings",
-    "PUT /settings": "{key: value, ...} — user_name, active_connection, active_preset, default_me, "
-                     "notes_display, retrieval, lorebooks, ...",
+    "PUT /settings": "{key: value, ...} — user_name, active_connection, active_preset, default_me, text_colors, "
+                     "chat_view, chat_density, chat_font_size, thinking_display, message_actions, message_pinned, "
+                     "reading_hide_seconds, notes_display, notes_shown, character_themes, regex_live, retrieval, lorebooks, ...",
     "GET /connections": "connections (no keys): name, base_url, model, params",
     "PUT /connections/{id}": "{name?, model?, params?} — keys are not here. params are ALL the model settings (temperature, top_p, max_tokens, reasoning_effort, max_context_tokens ...): they live only here, not in presets; send the whole object",
     "GET /presets": "prompt presets (the built-in one cannot be changed: copy it with POST /presets {name, from})",
@@ -98,17 +110,46 @@ HINTS = {
     "PUT /presets/{id}": "{name?, data?} — data as GET returns it",
     "DELETE /presets/{id}": "delete a preset",
     "GET /lorebooks/{id}": "a lorebook", "PUT /lorebooks/{id}": "{name?, description?, settings?}",
+    "GET /lorebook-uses": "?scope=global|character|chat&target=... — active lorebooks",
+    "PUT /lorebook-uses": "{scope, target?, ids: [...]} — set active lorebooks",
+    "PUT /chats/{id}/lore-order": "{order: [...]} — lorebook priority order for this chat",
     "PUT /blocks/{id}": "change a bubble / lorebook entry (fields as GET .../blocks returns)",
     "DELETE /blocks/{id}": "delete a bubble with its sub-bubbles",
-    "POST /notes": "{scope: global|character|chat, owner_id?, title, text, ...} — an author's note",
+    "GET /notes": "?scope=global|character|chat&owner_id= — author's notes",
+    "GET /chats/{id}/notes": "all notes active in this chat (chat, characters, global)",
+    "POST /notes": "{scope: global|character|chat, owner_id?, title, text, enabled?, depth?, role?, interval?, mode?, place?} — an author's note",
     "PUT /notes/{id}": "change an author's note (fields as GET /notes returns)",
     "DELETE /notes/{id}": "delete an author's note",
+    "GET /chats/{id}/message-notes": "notes attached to messages in this chat",
+    "POST /chats/{id}/message-notes": "{message_id, text, role?, title?, kind?: 'visible'|'hidden'}",
     "PUT /message-notes/{id}": "change a note kept beside a message",
     "DELETE /message-notes/{id}": "delete a note kept beside a message",
+    "GET /regex": "all regex rules grouped by global, characters, presets",
+    "GET /regex/rules": "?scope=global|character|preset&owner= — list regex rules",
+    "POST /regex/rules": "{scope, owner?, name, find, replace, enabled?, places, when, min_depth?, max_depth?, run_on_edit?, macros?, render_html?, trim?}",
+    "PUT /regex/rules/{id}": "update fields of a regex rule",
+    "DELETE /regex/rules/{id}": "delete a regex rule",
+    "POST /regex/rules/{id}/copy": "duplicate a regex rule",
+    "PUT /regex/order": "{scope, owner?, ids: [...]} — reorder regex rules",
+    "POST /regex/try": "{rule: {...}, text, chat_id?} — test a regex rule without saving",
+    "POST /regex/messages/{id}/original": "restore a message's text before stored regex changed it",
+    "GET /groups": "?kind=chat|character|lorebook — groups/folders and item assignments",
+    "POST /groups": "{kind: 'chat'|'character'|'lorebook', name} — create a group/folder",
+    "POST /groups/assign": "{kind, item_ids: [...], group_id: id|null} — move items to a group (null = ungroup)",
+    "PUT /groups/{id}": "{name} — rename a group",
+    "DELETE /groups/{id}": "delete a group (items stay)",
+    "GET /search": "?q=&character_id=&group_id= — search messages across all chats",
     "GET /profiles": "connection profiles", "DELETE /profiles/{id}": "delete a profile",
     "POST /profiles/{id}/apply": "switch to the profile",
+    "GET /parallel": "parallel generation settings",
+    "PUT /parallel": "{enabled, mode: 'variants'|'first'|'pick', targets: [{connection, model, count}]}",
     "GET /templates": "instruct templates", "GET /lorebooks": "lorebooks",
+    "GET /spending/settings": "spending display, currency, limits, custom model prices",
+    "PUT /spending/settings": "update spending display, currency, limits, custom prices",
     "GET /spending/report": "spending by model, by day, plugins, the assistant",
+    "GET /backups": "list local backups", "POST /backups": "create a manual backup now",
+    "PUT /backups/settings": "configure automatic backups",
+    "GET /doctor": "check database and data health", "POST /doctor/fix": "fix issues found by doctor",
 }
 
 
@@ -319,7 +360,94 @@ async def read_chat(env: Env, args: dict[str, Any]) -> Outcome:
         if meta.get("reasoning"):
             lines.append(f"  (the model's reasoning for #{m['depth'] + 1}: {meta['reasoning']})")
     shown = f"messages {chosen[0]['depth'] + 1}–{chosen[-1]['depth'] + 1} of {total}" if chosen else f"0 of {total}"
-    return Outcome(f"Chat {chat_id}, {shown}:\n\n" + "\n\n".join(lines))
+    # Keep read_chat within a safe prompt budget (newest messages preserved in full).
+    max_chat_chars = 24_000
+    body = "\n\n".join(lines)
+    if len(body) > max_chat_chars:
+        kept: list[str] = []
+        size = 0
+        for chunk in reversed(lines):
+            if kept and size + len(chunk) + 2 > max_chat_chars:
+                break
+            kept.append(chunk)
+            size += len(chunk) + 2
+        kept.reverse()
+        body = (f"[Older messages omitted to fit context; pass from_number/to_number to read earlier ones.]\n\n"
+                + "\n\n".join(kept))
+    return Outcome(f"Chat {chat_id}, {shown}:\n\n" + body)
+
+
+async def replace_in_chat(env: Env, args: dict[str, Any]) -> Outcome:
+    """Atomic find/replace (plain or JS regex) across active-branch messages of a chat, with full undo."""
+    from tavern.core.regex import build_spec
+    from tavern.core.regex_runner import RUNNER
+
+    chat_id = _chat_id(env, args)
+    find = args.get("find")
+    if not isinstance(find, str) or find == "":
+        raise ToolError("Argument 'find' must be non-empty text (or /pattern/flags when regex=true)")
+    replace = args.get("replace", "")
+    if not isinstance(replace, str):
+        raise ToolError("Argument 'replace' must be text")
+    use_regex = bool(args.get("regex", False))
+    roles = args.get("roles")
+    if roles is not None:
+        if not isinstance(roles, list) or any(r not in ("user", "assistant", "system") for r in roles):
+            raise ToolError("Argument 'roles' must be a list of 'user', 'assistant', 'system'")
+        role_set = set(roles)
+    else:
+        role_set = {"user", "assistant", "system"}
+    dry_run = bool(args.get("dry_run", False))
+    path = env.ctx.chats.active_path(chat_id)
+    total = len(path)
+    first, last = args.get("from_number"), args.get("to_number")
+    if first is not None or last is not None:
+        try:
+            low, high = int(first or 1), int(last or total)
+        except (TypeError, ValueError):
+            raise ToolError("from_number and to_number must be message numbers") from None
+        targets = [m for m in path if low <= m["depth"] + 1 <= high and m["role"] in role_set]
+    else:
+        targets = [m for m in path if m["role"] in role_set]
+    if not targets:
+        return Outcome({"changed": 0, "checked": 0, "note": "no matching messages"})
+
+    updates: list[tuple[dict[str, Any], str]] = []
+    if use_regex:
+        spec, _ = build_spec({"find": find, "replace": replace, "macros": "none", "trim": []})
+        items = [{"text": m["content"] or "", "rules": [0]} for m in targets]
+        outcome = RUNNER.run([spec], items)
+        if outcome.skipped:
+            raise ToolError(f"Regex skipped ({outcome.skipped.get(0, 'error')})")
+        for m, out in zip(targets, outcome.outs):
+            if out != (m["content"] or ""):
+                updates.append((m, out))
+    else:
+        for m in targets:
+            before = m["content"] or ""
+            after = before.replace(find, replace)
+            if after != before:
+                updates.append((m, after))
+
+    if dry_run or not updates:
+        return Outcome({
+            "dry_run": dry_run,
+            "checked": len(targets),
+            "changed": len(updates),
+            "sample": [{"number": m["depth"] + 1, "id": m["id"], "role": m["role"],
+                        "before": (m["content"] or "")[:120], "after": after[:120]}
+                       for m, after in updates[:5]],
+        })
+
+    await wait_quiet(env)
+    with Recorder(env.ctx.db) as rec:
+        for m, after in updates:
+            env.ctx.chats.set_content(m["id"], after)
+    what = str(args.get("what") or f"Замена текста в чате: изменено сообщений — {len(updates)}")[:200]
+    return Outcome(
+        {"ok": True, "checked": len(targets), "changed": len(updates)},
+        what, rec.snapshot(), ("chat",),
+    )
 
 
 # --- themes -----------------------------------------------------------------------------------
@@ -399,6 +527,55 @@ async def set_theme(env: Env, args: dict[str, Any]) -> Outcome:
     return Outcome({"ok": True}, f"Включена тема «{theme['name']}»", undo, ("theme",))
 
 
+async def set_theme_colors(env: Env, args: dict[str, Any]) -> Outcome:
+    theme_id = str(args.get("theme_id") or _active_theme(env))
+    colors = args.get("colors")
+    if not isinstance(colors, dict):
+        raise ToolError("Argument 'colors' must be an object (e.g. {\"bg\": \"#111\", \"accent\": \"#ff85b8\"})")
+    if env.ctx.themes.get(theme_id)["builtin"]:
+        raise ToolError("Built-in themes are not changed: make_theme first")
+    try:
+        old = env.ctx.themes.file(theme_id, "theme.css").read_bytes()
+    except NotFound:
+        old = None
+    theme = env.ctx.themes.set_colors(theme_id, colors)
+    undo = {**snapshot.empty(), "themes": [{"id": theme_id, "path": "theme.css",
+                                            "old": base64.b64encode(old).decode("ascii") if old is not None else None}]}
+    return Outcome({"ok": True}, f"Тема «{theme['name']}»: обновлены цвета", undo, ("theme",))
+
+
+async def delete_theme_file(env: Env, args: dict[str, Any]) -> Outcome:
+    theme_id = str(args.get("theme_id") or _active_theme(env))
+    rel = str(args.get("path") or "")
+    if not rel:
+        raise ToolError("Argument 'path' is required")
+    if env.ctx.themes.get(theme_id)["builtin"]:
+        raise ToolError("Built-in themes cannot be modified")
+    old = env.ctx.themes.file(theme_id, rel).read_bytes()
+    theme = env.ctx.themes.get(theme_id)
+    env.ctx.themes.delete_file(theme_id, rel)
+    undo = {**snapshot.empty(), "themes": [{"id": theme_id, "path": rel,
+                                            "old": base64.b64encode(old).decode("ascii")}]}
+    return Outcome({"ok": True}, f"Тема «{theme['name']}»: удалён файл {rel}", undo, ("theme",))
+
+
+def _ask_delete_theme(env: Env, args: dict[str, Any]) -> str:
+    theme = env.ctx.themes.get(str(args.get("theme_id") or ""))
+    return f"Удалить тему «{theme['name']}»?"
+
+
+async def delete_theme(env: Env, args: dict[str, Any]) -> Outcome:
+    theme_id = str(args.get("theme_id") or "")
+    theme = env.ctx.themes.get(theme_id)
+    if theme["builtin"]:
+        raise ToolError("Built-in themes cannot be deleted")
+    undo = _settings_snapshot(env, "theme")
+    env.ctx.themes.delete(theme_id)
+    if env.ctx.settings.get("theme") == theme_id:
+        env.ctx.settings.delete("theme")
+    return Outcome({"ok": True}, f"Удалена тема «{theme['name']}»", undo, ("theme",))
+
+
 def undo_themes(ctx: Any, items: list[dict[str, Any]]) -> None:
     """The file side of undoing theme tools (the setting comes back with the rows)."""
     for item in items:
@@ -437,6 +614,30 @@ async def show(env: Env, args: dict[str, Any]) -> Outcome:
     return Outcome({"ok": True, "note": "opened on the page"})
 
 
+async def ui_state(env: Env, args: dict[str, Any]) -> Outcome:
+    """Read live structured UI state & visible controls from the open browser page (instant, no screenshots)."""
+    try:
+        result = await assistant_ui.request(env.ctx, "state")
+    except assistant_ui.NoPage as exc:
+        raise ToolError(str(exc)) from None
+    return Outcome(result)
+
+
+async def ui_action(env: Env, args: dict[str, Any]) -> Outcome:
+    """Execute a direct UI action in the open browser page without screenshots."""
+    action = str(args.get("action") or "").strip()
+    if not action:
+        raise ToolError("Argument 'action' is required")
+    payload = args.get("payload") or {}
+    if not isinstance(payload, dict):
+        raise ToolError("Argument 'payload' must be an object")
+    try:
+        result = await assistant_ui.request(env.ctx, action, payload)
+    except assistant_ui.NoPage as exc:
+        raise ToolError(str(exc)) from None
+    return Outcome(result)
+
+
 async def screenshot(env: Env, args: dict[str, Any]) -> Outcome:
     """Ask the open page for a picture of itself; the model sees it with the next results (ADR 0020)."""
     what = str(args.get("what") or "screen").lower()
@@ -452,36 +653,54 @@ async def screenshot(env: Env, args: dict[str, Any]) -> Outcome:
 
 
 TOOLS = (
-    Tool("screenshot", "Take a picture of the app as the person sees it, to check a theme or a screen by eye. "
-         "what: screen (the current screen) | phone (375x667) | tablet (768x1280). Needs the app open in a browser; "
-         "the person sees a note each time.", {"what": "screen | phone | tablet (default screen)"}, screenshot),
-    Tool("app_routes", "The catalog of everything the page can do: METHOD /path — what it takes.",
-         {"filter": "optional words, e.g. 'members' or 'notes'"}, app_routes),
-    Tool("app_call", "Do what the page does: one request from the catalog. Changes can be undone by the "
-         "user; deleting asks the user first.",
-         {"method": "GET | POST | PUT | DELETE", "path": "/chats/<id>/members ...", "query": "optional object",
-          "body": "optional JSON", "what": "for changes: one short line in the user's language, "
-          "e.g. «Борис: глубина 2» (shown in the journal and in the question before deleting)"},
+    Tool("ui_state", "Read live UI state of the open page as structured JSON (screen, viewport, layout, open chat, "
+         "open dialogs/settings tab, visible interactive controls). Instant, no screenshots.", {}, ui_state),
+    Tool("ui_action", "Control the app UI directly without screenshots: navigate, open any dialog/settings tab, "
+         "toggle device UI modes, or click/fill controls. Actions: go_home | open_chat {chat_id, message_id?} | "
+         "open_settings {tab?: main|connections|spending|prompt|lore|look|regex|pictures|plugins|skills|changes|backups} | "
+         "close_dialogs | open_character {character_id?} | open_lorebook {lorebook_id} | open_members | open_notes | "
+         "open_search | open_prompt {message_id?} | open_sheet {section: chats|characters|lorebooks|null} | "
+         "open_new_chat_picker | set_menu_mode {mode: top|side} | set_menu_folded {folded: bool} | "
+         "set_reading_mode {enabled: bool} | set_show_hidden_notes {enabled: bool} | set_composer_text {text} | "
+         "scroll_to_message {message_id} | click {slot?, aria_label?, text?, selector?} | "
+         "set_input {slot?, aria_label?, text?, selector?, value}.",
+         {"action": "action name", "payload": "optional object of parameters"}, ui_action, required=("action",)),
+    Tool("screenshot", "Legacy screenshot tool (hidden from default prompt; use ui_state / ui_action instead).",
+         {"what": "screen | phone | tablet (default screen)"}, screenshot, hidden=True),
+    Tool("app_routes", "Search the HTTP API catalog (METHOD /path — schema). Prefer the built-in map first; use filter to narrow.",
+         {"filter": "optional keywords, e.g. 'regex' or 'groups'"}, app_routes),
+    Tool("app_call", "Execute any allowed API request (GET/POST/PUT/DELETE). Changes are undoable; DELETE asks first.",
+         {"method": "GET | POST | PUT | DELETE", "path": "/settings, /chats/<id>/meta, /regex/rules ...",
+          "query": "optional object", "body": "optional JSON",
+          "what": "short Russian summary for the journal/undo"},
          app_call, _ask_app_call, ("method", "path")),
-    Tool("read_chat", "Messages of a chat by number with role, name, flags and the model's reasoning. "
-         "Default: the open chat, the last N from the settings.",
-         {"chat_id": "optional", "last": "how many from the end (0 = all)",
-          "from_number": "optional first number", "to_number": "optional last number"}, read_chat),
-    Tool("list_themes", "Themes: id, name, built in, which is on, files.", {}, list_themes),
-    Tool("read_theme_file", "A theme file as text (default: theme.css of the theme that is on).",
+    Tool("read_chat", "Read messages of a chat with role, name, flags and reasoning (default: open chat, last N).",
+         {"chat_id": "optional", "last": "how many from end (0 = all)",
+          "from_number": "optional first #", "to_number": "optional last #"}, read_chat),
+    Tool("replace_in_chat", "Bulk find-and-replace (plain text or JS /pattern/flags regex) across messages of a chat in ONE call with full undo.",
+         {"chat_id": "optional (default open chat)", "find": "text or /pattern/flags", "replace": "replacement text",
+          "regex": "optional bool (default false)", "roles": "optional list of user|assistant|system",
+          "from_number": "optional first #", "to_number": "optional last #", "dry_run": "optional bool"},
+         replace_in_chat, required=("find",)),
+    Tool("list_themes", "List themes: id, name, built_in, on, files.", {}, list_themes),
+    Tool("read_theme_file", "Read a theme file as text (default: active theme's theme.css).",
          {"theme_id": "optional", "path": "theme.css | theme.json | script.js ..."}, read_theme_file),
-    Tool("make_theme", "Make a new theme from the one that is on (or `from`) and switch it on. CSS variables: "
-         "--bg --panel --fg --muted --line --accent --accent-fg --danger --user --bot --radius --shadow, "
-         "places: [data-slot=...] (message, composer, sidebar, topbar, ...).",
-         {"name": "theme name", "css": "optional: the whole new theme.css", "from": "optional theme id"},
+    Tool("make_theme", "Create a new theme from the active one (or `from`) and switch it on.",
+         {"name": "theme name", "css": "optional whole theme.css", "from": "optional source theme id"},
          make_theme, required=("name",)),
-    Tool("write_theme_file", "Replace a text file of the user's own theme (built-in ones: make_theme first).",
-         {"theme_id": "optional, default the one that is on", "path": "theme.css ...", "content": "whole file"},
+    Tool("write_theme_file", "Replace a text file of a user theme (for built-in: make_theme first).",
+         {"theme_id": "optional", "path": "theme.css | script.js ...", "content": "whole file"},
          write_theme_file, required=("content",)),
-    Tool("set_theme", "Switch to another theme.", {"theme_id": "theme id"}, set_theme, required=("theme_id",)),
-    Tool("drive_guide", "How to connect copies on Google Drive (the app pass, Client ID, Google Cloud). "
-         "Give its text to the user as is.", {}, drive_guide),
-    Tool("show", "Open a chat or a character's card on the page so the user sees the result.",
+    Tool("set_theme_colors", "Set main palette colors of a user theme (bg, panel, fg, accent, ...).",
+         {"theme_id": "optional", "colors": "object {bg, panel, fg, accent, ...}"},
+         set_theme_colors, required=("colors",)),
+    Tool("delete_theme_file", "Delete a file from a user theme.",
+         {"theme_id": "optional", "path": "relative file path"}, delete_theme_file, required=("path",)),
+    Tool("set_theme", "Switch active theme.", {"theme_id": "theme id"}, set_theme, required=("theme_id",)),
+    Tool("delete_theme", "Delete a user theme (asks first).", {"theme_id": "theme id"},
+         delete_theme, _ask_delete_theme, required=("theme_id",)),
+    Tool("drive_guide", "Google Drive backup setup guide (give text verbatim).", {}, drive_guide),
+    Tool("show", "Open a chat or character card on the page (shortcut for ui_action).",
          {"chat_id": "or", "character_id": "one of the two"}, show),
 )
 

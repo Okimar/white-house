@@ -17,7 +17,7 @@
 // buttons keep their place but are hidden and inert (the row does not change height), no role menu, no plugin parts;
 // they work when the server's message takes its place.
 // Plugins add buttons to the header and plain-text lines under the text (core/plugins.js).
-import { html, useEffect, useRef, useState } from "../vendor/preact-htm.mjs";
+import { html, useEffect, useLayoutEffect, useRef, useState } from "../vendor/preact-htm.mjs";
 import { MAX_SHOWN, setNotesShown, useNotesShown } from "../core/notesShown.js";
 import { ROLES, roleOf } from "./roles.js";
 import { usageLine } from "../core/spending.js";
@@ -25,7 +25,7 @@ import { messageDividers, messageExtras, messageMenuItems, messageTrees, usePlug
 import { DEFAULT_PINNED, MESSAGE_ACTIONS, splitActions } from "../core/messageActions.js";
 import { MessageTree } from "./PluginTree.js";
 import { Icon, IconButton } from "./Icon.js";
-import { MenuButton, openMenu } from "./Menu.js";
+import { MenuButton, closeMenu, openMenu } from "./Menu.js";
 import { ask } from "./Dialogs.js";
 import { copyText } from "../core/clipboard.js";
 import { notify } from "../core/notify.js";
@@ -113,22 +113,121 @@ export function Message({ message, notes = [], showHidden, notesOpen, notesDispl
     if (editing !== message.content && !(await ask("Отменить редактирование? Несохранённые изменения будут потеряны.", { ok: "Сбросить изменения", danger: true }))) return;
     setEditing(null);
   };
-  // The field is as tall as its text, so the chat scrolls instead of the field.
-  const grow = (el) => { if (el) { el.style.height = "auto"; el.style.height = el.scrollHeight + "px"; } };
+  // Measure edited text on an off-screen textarea instead of resetting height to "auto" on every keystroke
+  // (which momentarily collapsed the field, triggered VirtualList's ResizeObserver, and shook the screen).
   const editRef = useRef(null);
+  const editWrapRef = useRef(null);
+  const editMeasurer = useRef(null);
   const isEditing = editing !== null;
-  useEffect(() => {
+
+  const syncEditHeight = (el, value) => {
+    if (!el) return false;
+    if (!editMeasurer.current) {
+      const m = document.createElement("textarea");
+      m.setAttribute("aria-hidden", "true");
+      m.tabIndex = -1;
+      Object.assign(m.style, {
+        position: "absolute", left: "-9999px", top: "0", height: "auto",
+        visibility: "hidden", overflow: "hidden", pointerEvents: "none",
+      });
+      document.body.appendChild(m);
+      editMeasurer.current = m;
+    }
+    const m = editMeasurer.current;
+    const css = getComputedStyle(el);
+    for (const k of ["boxSizing", "fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "paddingTop",
+      "paddingBottom", "paddingLeft", "paddingRight", "borderTopWidth", "borderBottomWidth", "borderLeftWidth",
+      "borderRightWidth", "whiteSpace", "wordBreak", "overflowWrap", "tabSize"]) m.style[k] = css[k];
+    m.style.width = `${el.offsetWidth}px`;
+    m.rows = el.rows || 1;
+    m.value = value || "";
+    const borders = css.boxSizing === "border-box"
+      ? parseFloat(css.borderTopWidth) + parseFloat(css.borderBottomWidth) : 0;
+    const next = Math.max(24, Math.ceil(m.scrollHeight + borders));
+    const want = `${next}px`;
+    if (el.style.height !== want) {
+      el.style.height = want;
+      return true;
+    }
+    return false;
+  };
+
+  const keepEditorVisible = () => {
+    const wrap = editWrapRef.current;
+    if (!wrap) return;
+    const list = wrap.closest(".vlist");
+    if (!list) return;
+    const vv = window.visualViewport;
+    const kbInset = vv ? Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height))) : 0;
+    const wantPad = kbInset > 0 ? `${kbInset + 24}px` : "";
+    if (list.style.paddingBottom !== wantPad) list.style.paddingBottom = wantPad;
+    const listRect = list.getBoundingClientRect();
+    const visibleBottom = vv ? Math.min(listRect.bottom, vv.offsetTop + vv.height) : listRect.bottom;
+    const visibleTop = vv ? Math.max(listRect.top, vv.offsetTop) : listRect.top;
+    const wrapRect = wrap.getBoundingClientRect();
+    const margin = 16;
+    if (wrapRect.bottom > visibleBottom - margin) {
+      list.scrollTop += Math.ceil(wrapRect.bottom - (visibleBottom - margin));
+    } else if (wrapRect.top < visibleTop + 8 && wrapRect.height <= (visibleBottom - visibleTop - margin)) {
+      list.scrollTop -= Math.ceil((visibleTop + 8) - wrapRect.top);
+    }
+  };
+
+  useLayoutEffect(() => {
     const el = editRef.current;
     if (!isEditing || !el) return;
-    grow(el);
-    el.focus({ preventScroll: true });
-    el.setSelectionRange(el.value.length, el.value.length);
+    const grew = syncEditHeight(el, editing);
+    if (grew) keepEditorVisible();
+  }, [isEditing, editing]);
+
+  useEffect(() => {
+    if (!isEditing) {
+      if (editMeasurer.current) { editMeasurer.current.remove(); editMeasurer.current = null; }
+      return undefined;
+    }
+    const el = editRef.current;
+    const wrap = editWrapRef.current;
+    const list = wrap ? wrap.closest(".vlist") : null;
+    if (el) {
+      syncEditHeight(el, el.value);
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
+    let raf = 0;
+    const scheduleVisible = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(keepEditorVisible);
+    };
+    scheduleVisible();
+    const t1 = setTimeout(scheduleVisible, 120);
+    const t2 = setTimeout(scheduleVisible, 320);
+    const vv = window.visualViewport;
+    if (vv) {
+      vv.addEventListener("resize", scheduleVisible);
+      vv.addEventListener("scroll", scheduleVisible);
+    }
+    window.addEventListener("resize", scheduleVisible);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(t1);
+      clearTimeout(t2);
+      if (vv) {
+        vv.removeEventListener("resize", scheduleVisible);
+        vv.removeEventListener("scroll", scheduleVisible);
+      }
+      window.removeEventListener("resize", scheduleVisible);
+      if (list) list.style.paddingBottom = "";
+      if (editMeasurer.current) { editMeasurer.current.remove(); editMeasurer.current = null; }
+    };
   }, [isEditing]);
 
-  const pickRole = (button) => openMenu(button, ROLES.map((r) => ({
-    icon: r.icon, label: r.label + (r.id === message.role ? " (сейчас)" : ""), disabled: r.id === message.role,
-    onClick: () => onRole(r.id, { ids: [message.id] }),
-  })));
+  const pickRole = (button) => {
+    if (button.getAttribute("aria-expanded") === "true") { closeMenu(); return; }
+    openMenu(button, ROLES.map((r) => ({
+      icon: r.icon, label: r.label + (r.id === message.role ? " (сейчас)" : ""), disabled: r.id === message.role,
+      onClick: () => onRole(r.id, { ids: [message.id] }),
+    })));
+  };
 
   // notesOpen: true / false once the user pressed the notes button or fold here; undefined = automatic.
   const hidden = notes.filter((n) => n.kind === "hidden");
@@ -279,10 +378,11 @@ export function Message({ message, notes = [], showHidden, notesOpen, notesDispl
       </header>`}
       ${editing !== null
         ? html`
-          <div class="msg-edit-wrap" data-slot="message-edit-wrap">
+          <div class="msg-edit-wrap" ref=${editWrapRef} data-slot="message-edit-wrap">
             <textarea class="body edit-inline" ref=${editRef} value=${editing} rows="1" spellcheck="false"
               aria-label="Текст сообщения" disabled=${saving}
-              onInput=${(e) => { setEditing(e.target.value); grow(e.target); }}
+              onFocus=${() => requestAnimationFrame(keepEditorVisible)}
+              onInput=${(e) => setEditing(e.target.value)}
               onKeyDown=${(e) => {
                 if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); }
                 else if (e.key === "Escape") { e.preventDefault(); cancel(); }
@@ -294,7 +394,7 @@ export function Message({ message, notes = [], showHidden, notesOpen, notesDispl
             </div>
           </div>`
         : html`${thinking && thinkingDisplay !== "hidden" && html`<details class=${"thinking" + (streaming && !text ? " thinking-streaming" : "")} data-slot="message-thinking"
-            open=${thinkingDisplay === "open" || (streaming && !text)}>
+            open=${thinkingDisplay === "open" || !text}>
             <summary title="Ход мыслей модели перед ответом"><${Icon} name="brain" class="thinking-brain" /> <span>Размышления${streaming && !text ? "…" : ""}</span><span class="spacer"></span><${Icon} name="chevron-down" class="thinking-chevron" /></summary><div class="thinking-text" role="region" aria-label="Текст размышлений">${renderMarkdown(thinking, textColors)}</div>
           </details>`}
           ${(pending ? [] : messageTrees(message)).map((t, i) => html`<${MessageTree} key=${t.owner + i} owner=${t.owner} tree=${t.tree} />`)}
@@ -306,9 +406,11 @@ export function Message({ message, notes = [], showHidden, notesOpen, notesDispl
             title="Ответил запасной маршрут, так как основное подключение не ответило"><${Icon} name="corner-down-right" /> через ${String(meta.via).replaceAll("↪", "→")}</div>`}
           ${excluded && html`<div class="msg-excluded-note muted" data-slot="message-excluded"
             title="Сообщение исключено из контекста модели, но остаётся в истории чата"><${Icon} name="eye-off" /> Скрыто от модели</div>`}
-          <div class=${"body" + (shown && shown.pending ? " regex-pending" : "")} data-slot="message-body"
-            aria-live=${streaming ? "polite" : null}>${shown && shown.nodes
-            ? html`<${RegexNodes} nodes=${shown.nodes} />` : renderMarkdown(shown && !shown.pending ? shown.text : text, textColors)}${streaming && html`<span class="caret" aria-hidden="true"></span>`}</div>
+          ${(!streaming && !text && thinking)
+            ? html`<div class="body body-thinking-only muted" data-slot="message-body">Генерация прервана на этапе размышлений</div>`
+            : html`<div class=${"body" + (shown && shown.pending ? " regex-pending" : "")} data-slot="message-body"
+                aria-live=${streaming ? "polite" : null}>${shown && shown.nodes
+                ? html`<${RegexNodes} nodes=${shown.nodes} />` : renderMarkdown(shown && !shown.pending ? shown.text : text, textColors)}${streaming && html`<span class="caret" aria-hidden="true"></span>`}</div>`}
           ${typeof meta.regex_before === "string" && !streaming && !pending && onRegexUndo && html`<div class="msg-regex-note muted" data-slot="message-regex-note">
             Текст изменён регекс-правилом. <button type="button" class="link" onClick=${() => onRegexUndo(message.id)}>Вернуть как было</button></div>`}
           ${!streaming && !pending && messageExtras(message).map((line, i) => html`<div key=${line.owner + i} class="msg-plugin"

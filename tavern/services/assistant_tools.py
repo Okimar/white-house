@@ -70,6 +70,7 @@ class Tool:
     run: Callable[[Env, dict[str, Any]], Awaitable[Outcome]]
     confirm: Callable[[Env, dict[str, Any]], str] | None = None
     required: tuple[str, ...] = ()
+    hidden: bool = False
 
 
 # --- helpers ----------------------------------------------------------------------------------
@@ -219,8 +220,18 @@ async def list_bubbles(env: Env, args: dict[str, Any]) -> Outcome:
     return Outcome(out)
 
 
+def _block(env: Env, block_id: Any) -> dict[str, Any]:
+    bid = _text({"id": block_id}, "id")
+    try:
+        return env.ctx.blocks.get(bid)
+    except AppError:
+        raise ToolError(
+            f"Block {bid!r} not found. Never guess or modify IDs: copy exact 'id' values from list_bubbles."
+        ) from None
+
+
 async def read_bubble(env: Env, args: dict[str, Any]) -> Outcome:
-    block = env.ctx.blocks.get(_text(args, "id"))
+    block = _block(env, args.get("id"))
     view = _block_view(block, full=True)
     view["linked_to"] = _linked(env, block["owner_id"], block["id"])
     return Outcome(view)
@@ -253,7 +264,7 @@ async def create_bubble(env: Env, args: dict[str, Any]) -> Outcome:
 
 
 async def update_bubble(env: Env, args: dict[str, Any]) -> Outcome:
-    block = env.ctx.blocks.get(_text(args, "id"))
+    block = _block(env, args.get("id"))
     changes = _block_fields(_dict(args, "changes"))
     undo = snapshot.capture(env.ctx.db, "character_blocks", {"id": block["id"]})
     await character_tree.update_block(env.ctx, block["id"], changes)
@@ -262,12 +273,12 @@ async def update_bubble(env: Env, args: dict[str, Any]) -> Outcome:
 
 
 def _ask_delete_bubble(env: Env, args: dict[str, Any]) -> str:
-    block = env.ctx.blocks.get(_text(args, "id"))
+    block = _block(env, args.get("id"))
     return f"Удалить пузырь «{block['title']}» ({_owner_name(env, block['owner_id'])}) с вложенными?"
 
 
 async def delete_bubble(env: Env, args: dict[str, Any]) -> Outcome:
-    block = env.ctx.blocks.get(_text(args, "id"))
+    block = _block(env, args.get("id"))
     undo = snapshot.capture(env.ctx.db, "character_blocks", {"id": block["id"]}, cascade=True)
     await character_tree.delete_block(env.ctx, block["id"])
     return Outcome({"ok": True}, f"{_owner_name(env, block['owner_id'])}: удалён пузырь «{block['title']}»",
@@ -528,9 +539,11 @@ TOOLS: dict[str, Tool] = {t.name: t for t in (
 
 
 def describe() -> str:
-    """The tool list as the model reads it."""
+    """The tool list as the model reads it (hidden legacy tools are omitted)."""
     lines = []
     for tool in TOOLS.values():
+        if tool.hidden:
+            continue
         args = "; ".join(f"{k}: {v}" for k, v in tool.args.items()) or "no arguments"
         lines.append(f"- {tool.name}: {tool.description} Args: {args}")
     return "\n".join(lines)

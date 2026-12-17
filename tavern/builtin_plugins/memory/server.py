@@ -41,6 +41,8 @@ def setup(api: Any) -> None:
         timers.clear()
 
     api.on_unload(cache.clear)
+    api.on_unload(inject.clear_prefix_cache)
+    api.on_unload(recall.invalidate_all)
     api.on_unload(stop_timers)
 
     def wake(chat_id: str | None, delay: float | None = None) -> None:
@@ -111,6 +113,12 @@ def setup(api: Any) -> None:
         return messages
 
     api.on("prompt.built", built)
+
+    def on_cache_reset(connection_id: str = "", **_: Any) -> None:
+        inject.clear_prefix_cache(connection_id or None)
+        recall.invalidate_all()
+
+    api.on("cache.reset", on_cache_reset)
 
     def _chat_id(payload: dict[str, Any]) -> str:
         chat_id = payload.get("chat_id")

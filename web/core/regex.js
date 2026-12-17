@@ -27,12 +27,14 @@ export function useRegexDisplay(chatId, messages, streams) {
   const [, bump] = useState(0);
   const done = useRef(new Map());   // key -> result
   const last = useRef(new Map());   // message id -> the latest result (shown while a new one is on its way)
+  const seenStreamed = useRef(new Set()); // message ids that were visible while streaming: never blank with regex-pending
   const failed = useRef(false);
   const token = useRef(0);
 
   useEffect(() => {
     done.current = new Map();
     last.current = new Map();
+    seenStreamed.current = new Set();
     failed.current = false;
     if (SAFE_MODE || !chatId) { setSummary(null); return undefined; }
     const load = () => api.get(`/regex/summary?chat_id=${encodeURIComponent(chatId)}`)
@@ -90,19 +92,23 @@ export function useRegexDisplay(chatId, messages, streams) {
         failed.current = true; // the rules cannot be reached: show the stored text rather than nothing
         bump((n) => n + 1);
       }
-    }, wanted.some((w) => w.stream) ? STREAM_MS : 30);
+    }, wanted.some((w) => w.stream) ? STREAM_MS : 0);
     return () => clearTimeout(timer);
   }, [on, screen, summary && summary.stamp, messages, streams]);
 
   const shown = (message, streamText) => {
     if (!on || failed.current || !SHOWN_ROLES.has(message.role)) return null;
     const streaming = streamText !== null && streamText !== undefined;
+    if (streaming) seenStreamed.current.add(message.id);
     if (!screen && !streaming) return null;
     const text = streaming ? streamText : message.content || "";
     const found = done.current.get(keyOf(message, text));
     if (found) return found.changed ? found : null;
     const before = last.current.get(message.id);
-    if (before && streaming) return before.changed ? before : null;
+    // Keep the last regex-rendered result (or the already-visible streamed text) while the final
+    // post-stream pass is in flight, so finishing a generation never blanks the message with .regex-pending.
+    if (before) return before.changed ? before : null;
+    if (streaming || seenStreamed.current.has(message.id)) return null;
     return { pending: true };
   };
   // The thinking of a reply after the rules: its text, or null = show it as stored (also while the answer is on its way:
@@ -112,7 +118,7 @@ export function useRegexDisplay(chatId, messages, streams) {
     const streaming = streamThinking !== null && streamThinking !== undefined;
     const text = streaming ? streamThinking : (message.swipe_meta || {}).reasoning || "";
     if (!text) return null;
-    const found = done.current.get(thoughtKey(message, text)) || (streaming ? last.current.get("r|" + message.id) : null);
+    const found = done.current.get(thoughtKey(message, text)) || last.current.get("r|" + message.id);
     return found && found.changed ? found.text : null;
   };
   // Rules of this chat that are on but wait for «Разрешить» (came with a card or a preset): the top bar says so.

@@ -27,7 +27,9 @@ log = logging.getLogger(__name__)
 def _public(ctx: Any, conn: dict[str, Any]) -> dict[str, Any]:
     keys = ctx.providers.keys(conn["id"])
     found = services.service_threshold(conn)
+    epochs = ctx.settings.get("cache_epochs") or {}
     return {**conn, "has_key": any(k["key"] for k in keys), "keys": K.public_keys(keys),
+            "cache_epoch": int(epochs.get(conn["id"], 0)),
             "meaning_threshold": {"service": found[0], "value": found[1]} if found else None}
 
 
@@ -279,6 +281,21 @@ async def probe_settings(request: Request) -> JSONResponse:
     return JSONResponse({"model": model, "probe": results})
 
 
+async def reset_cache(request: Request) -> JSONResponse:
+    """Bump this connection's prompt cache epoch so Memory++ refreshes its frozen prefix on the next reply."""
+    ctx = ctx_of(request)
+    conn = ctx.connections.get(request.path_params["id"])
+    epochs = dict(ctx.settings.get("cache_epochs") or {})
+    epoch = int(epochs.get(conn["id"], 0)) + 1
+    epochs[conn["id"]] = epoch
+    ctx.settings.set("cache_epochs", epochs)
+    embed_cache = getattr(ctx, "_query_embed_cache", None)
+    if embed_cache is not None:
+        embed_cache.clear()
+    await ctx.events.emit("cache.reset", connection_id=conn["id"], epoch=epoch)
+    return JSONResponse({"connection_id": conn["id"], "epoch": epoch})
+
+
 async def get_parallel(request: Request) -> JSONResponse:
     return JSONResponse(parallel.get_settings(ctx_of(request)))
 
@@ -311,4 +328,5 @@ routes = [
     Route("/connections/{id}/model-info", model_info, methods=["GET"]),
     Route("/connections/{id}/inspect", inspect_models, methods=["POST"]),
     Route("/connections/{id}/probe", probe_settings, methods=["POST"]),
+    Route("/connections/{id}/reset-cache", reset_cache, methods=["POST"]),
 ]

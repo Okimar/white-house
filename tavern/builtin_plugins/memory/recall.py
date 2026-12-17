@@ -62,6 +62,11 @@ def invalidate(chat_id: str) -> None:
         _SCENE_CACHE.pop(key, None)
 
 
+def invalidate_all() -> None:
+    """Drop every cached recall snapshot across all chats (explicit cache reset)."""
+    _SCENE_CACHE.clear()
+
+
 def plain_preview(text: str, limit: int = 160) -> str:
     """Strip common Markdown markers and collapse whitespace for clean index/UI previews."""
     cleaned = _MD_STRIP.sub("", text or "")
@@ -362,18 +367,48 @@ async def active_recall(
         api, cache, job, history, live_chapters, sums, chunks_map, active_faces, active_threads, recent,
     )
 
-    # Check branch-safe & speaker-isolated sticky scene cache
+    # Check branch-safe & speaker-isolated scene cache:
+    # 1) Exact same turn (regenerate / retry / delete-and-resend of identical message): always reuse the
+    #    cached recall result verbatim without calling the recall LLM again, so identical requests build
+    #    identical prompts.
+    # 2) Forward turns on the same branch: reuse sticky recall for `recall_sticky` turns unless topic changed.
     sticky_turns = max(0, int(api.settings.get("recall_sticky", 3)))
+    depth = max(0, int(api.settings.get("recall_depth", 1)))
     cache_key = (chat_id, speaker_id or "")
     history_ids = {m["id"] for m in history}
-    cached = _SCENE_CACHE.get(cache_key) if (not force and not dry_run and sticky_turns > 0) else None
+    tip_id = history[-1]["id"] if history else ""
+    tip_key = character_tree.turn_key(history)
+    cached = _SCENE_CACHE.get(cache_key) if (not force and not dry_run) else None
     if cached is not None:
+        same_turn = (
+            bool(tip_id)
+            and cached.get("tip_key") == tip_key
+            and cached.get("mode") == mode
+            and cached.get("depth") == depth
+        )
+        if same_turn:
+            diaglog.info(api, "recall", "same_turn_cache", "Повтор того же запроса: переиспользован результат recall",
+                         chat_id=chat_id, speaker=speaker_name or speaker_id)
+            return {
+                "extras": list(cached["extras"]),
+                "chapter_ids": set(cached["chapter_ids"]),
+                "face_ids": set(cached["face_ids"]),
+                "thread_ids": set(cached["thread_ids"]),
+                "used": bool(cached.get("used", True)),
+                "error": "",
+                "trace": [f"same_turn({', '.join(cached['trace']) or 'recall'})"],
+                "reason": "same_turn_cache",
+                "brief": cached.get("brief", ""),
+                "local_hints": local_hints,
+            }
         same_branch_forward = cached["tip_id"] in history_ids and len(history) > cached["hist_len"]
         new_topic = bool(top_chapters and not top_chapters.issubset(cached["chapter_ids"]))
-        if same_branch_forward and cached["left"] > 0 and not new_topic and not (mode == "always"):
+        has_payload = bool(cached["extras"] or cached["face_ids"] or cached["thread_ids"])
+        if same_branch_forward and sticky_turns > 0 and cached["left"] > 0 and has_payload and not new_topic and not (mode == "always"):
             cached["left"] -= 1
             cached["hist_len"] = len(history)
-            cached["tip_id"] = history[-1]["id"] if history else ""
+            cached["tip_id"] = tip_id
+            cached["tip_key"] = tip_key
             diaglog.info(api, "recall", "cache_hit", f"Переиспользована справка из кэша сцены (осталось ходов: {cached['left']})",
                          chat_id=chat_id, speaker=speaker_name or speaker_id)
             return {
@@ -494,7 +529,10 @@ async def active_recall(
     try:
         llm = clients.get("recall")
         for step in range(MAX_RECALL_STEPS):
-            value = await asyncio.wait_for(llm.generate_json(convo, schema=prompts.RECALL_SCHEMA), timeout=RECALL_TIMEOUT)
+            value = await asyncio.wait_for(
+                llm.generate_json(convo, schema=prompts.RECALL_SCHEMA, temperature=0),
+                timeout=RECALL_TIMEOUT,
+            )
             calls = [c for c in (value.get("calls") or []) if isinstance(c, dict)]
             if not calls or value.get("done") is True or step == MAX_RECALL_STEPS - 1:
                 break
@@ -585,7 +623,6 @@ async def active_recall(
                 blocks.append(f"Точные сообщения №{lo}–№{hi}:\n" + "\n".join(lines))
                 labels.append(f"№{lo}–{hi}")
 
-    depth = max(0, int(api.settings.get("recall_depth", 1)))
     extra = _frame_recalled_extra(blocks, "Вспомнено: " + (", ".join(labels) or "память"), depth)
     extras = [extra] if extra is not None else []
 
@@ -601,10 +638,14 @@ async def active_recall(
         if idx is not None:
             thread_ids.add(active_threads[idx - 1][0]["id"])
 
-    if not dry_run and sticky_turns > 0 and (extras or face_ids or thread_ids) and history:
+    if not dry_run and history:
         _SCENE_CACHE[cache_key] = {
-            "tip_id": history[-1]["id"],
+            "tip_id": tip_id,
+            "tip_key": tip_key,
             "hist_len": len(history),
+            "mode": mode,
+            "depth": depth,
+            "used": True,
             "left": sticky_turns,
             "extras": list(extras),
             "chapter_ids": set(chapter_ids),

@@ -93,13 +93,14 @@ def _card(ctx: Any, target: str) -> tuple[str, str]:
 # -- the prompt (inside the reply, no request) -----------------------------------------------------
 
 
-def contribute(api: Any, job: Any, history: list[dict[str, Any]]) -> None:
-    """Development layers after the cards and «Сейчас:» lines on the chosen lorebook bubbles."""
+def collect(api: Any, job: Any, history: list[dict[str, Any]]) -> tuple[list[Extra], dict[str, str]]:
+    """Collect development layer extras and «Сейчас:» line map without mutating `prompt` (for cache snapshotting)."""
     settings = api.settings
     prompt = job.prompt_input
     db = api.ctx.db
     chat_id = job.chat["id"]
     path_ids = {m["id"] for m in history}
+    dev_extras: list[Extra] = []
     if development_on(settings):
         layers = store.anchored_for_path(db, chat_id, DEV, path_ids)
         flags = store.member_flags(db, chat_id)
@@ -110,14 +111,36 @@ def contribute(api: Any, job: Any, history: list[dict[str, Any]]) -> None:
                 if row is None or not row["text"].strip() or flags.get(member.character_id, {}).get("no_layer"):
                     continue
                 sent_persona = sent_persona or member.is_me
-                prompt.extras.append(layer_extra(member.name, member.character_id, row["text"], "after_card"))
+                dev_extras.append(layer_extra(member.name, member.character_id, row["text"], "after_card"))
             row = layers.get("user")
             if not sent_persona and row is not None and row["text"].strip() and \
                     not any(m.is_me for m in prompt.members) and not flags.get("user", {}).get("no_layer"):
-                prompt.extras.append(layer_extra(prompt.user_name, "", row["text"], "memory", source="user"))
-    if lines_on(settings) and prompt.lore:
+                dev_extras.append(layer_extra(prompt.user_name, "", row["text"], "memory", source="user"))
+    now_lines: dict[str, str] = {}
+    if lines_on(settings):
         lines = store.anchored_for_path(db, chat_id, NOW, path_ids)
-        add_now_lines(prompt, lines)
+        now_lines = {bid: row["text"].strip() for bid, row in lines.items() if row and row["text"].strip()}
+    return dev_extras, now_lines
+
+
+def apply_collected(prompt: Any, dev_extras: list[Extra], now_lines: dict[str, str]) -> None:
+    """Apply previously collected development extras and «Сейчас:» lines to `prompt`."""
+    for extra in dev_extras:
+        prompt.extras.append(extra)
+    if now_lines and prompt.lore:
+        for found in prompt.lore:
+            block_id = found.block["id"]
+            text = now_lines.get(block_id)
+            if not text:
+                continue
+            base = prompt.lore_rewritten.get(block_id, found.block["content"])
+            prompt.lore_rewritten[block_id] = f"{base.rstrip()}\nСейчас: {text}"
+
+
+def contribute(api: Any, job: Any, history: list[dict[str, Any]]) -> None:
+    """Development layers after the cards and «Сейчас:» lines on the chosen lorebook bubbles."""
+    dev_extras, now_lines = collect(api, job, history)
+    apply_collected(job.prompt_input, dev_extras, now_lines)
 
 
 def layer_extra(name: str, owner: str, text: str, place: str, *, source: str = "") -> Extra:

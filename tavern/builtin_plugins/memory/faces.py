@@ -147,7 +147,7 @@ def eligible(ctx: Any, chat_id: str, members: set[str]) -> tuple[list[dict[str, 
 
 
 def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[str, Any]], scan: list[str],
-               *, recalled_ids: set[str] | None = None) -> None:
+               *, recalled_ids: set[str] | None = None, depth_for_dynamic: int | None = None) -> None:
     settings = api.settings
     if not faces_on(settings):
         return
@@ -201,7 +201,10 @@ def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[
     shown = [f["name"] for f in chosen[:len(lines)]]
     prompt.extras.append(Extra(
         text="[Второстепенные лица — кто они такие; это не главные герои]\n" + "\n".join(lines),
-        source="plugin:memory:faces", label="Лица: " + ", ".join(shown), drop_rank=FACES_DROP_RANK))
+        source="plugin:memory:faces", label="Лица: " + ", ".join(shown),
+        place="depth" if depth_for_dynamic is not None else "memory",
+        depth=depth_for_dynamic if depth_for_dynamic is not None else 0,
+        drop_rank=FACES_DROP_RANK))
 
 
 # -- the job step ----------------------------------------------------------------------------------

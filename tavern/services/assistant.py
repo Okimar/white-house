@@ -160,6 +160,12 @@ def target(ctx: AppContext, source: str, chat_id: str | None) -> tuple[dict, str
     except NotFound as exc:
         raise Conflict(f"{exc.message}. Выберите модель помощника в его настройках.", code="no_connection") from None
     params.pop("max_context_tokens", None)
+    # Strip RP-style sampling penalties & clamp high creative temperature so JSON tool calls stay fast and exact.
+    for rp_key in ("frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "top_k"):
+        params.pop(rp_key, None)
+    temp = params.get("temperature")
+    if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp > 0.5:
+        params["temperature"] = 0.4
     return connection, model, request_params(connection["kind"], params)
 
 

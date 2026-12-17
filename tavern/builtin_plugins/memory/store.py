@@ -368,11 +368,17 @@ def put_hits(db: Database, chat_id: str, items: list[tuple[str, int, str]]) -> N
                          "what = excluded.what", (chat_id, chapter_id, gen, what))
 
 
-def next_generation(db: Database, chat_id: str) -> int:
-    """The memory's own reply counter of the chat (kept in the chat row's settings): one more reply."""
+def next_generation(db: Database, chat_id: str, tip: str = "") -> int:
+    """The memory's own reply counter of the chat (kept in the chat row's settings).
+    When `tip` matches the last turn's fingerprint (retry/regenerate on identical history), reuse the same
+    generation instead of advancing sticky timers."""
     row = chat_row(db, chat_id)
     settings = dict(row["settings"]) if row else {}
+    if tip and settings.get("gen_tip") == tip and int(settings.get("gen", 0)) > 0:
+        return int(settings["gen"])
     settings["gen"] = int(settings.get("gen", 0)) + 1
+    if tip:
+        settings["gen_tip"] = tip
     db.execute(f"UPDATE {CHATS} SET settings = ? WHERE chat_id = ?", (json.dumps(settings), chat_id))
     return int(settings["gen"])
 

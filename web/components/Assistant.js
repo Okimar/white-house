@@ -789,8 +789,11 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
         </div>`}
         ${isEmpty && html`<div class="assistant-empty-state" data-slot="assistant-empty">
           <${EmptyNote} title="Чем помочь?" icon="wand"
-            hint="Помощник умеет настраивать приложение, создавать персонажей и лорбуки, читать чат и искать в сети. Любое изменение можно будет отменить." />
+            hint="Помощник знает весь интерфейс White House, напрямую управляет экранами и настройками без скриншотов, редактирует чаты, регексы, персонажей и лорбуки. Любое изменение можно отменить." />
           <div class="assistant-suggestions" role="group" aria-label="Быстрый старт">
+            <button type="button" class="assistant-suggest-chip" onClick=${() => setText("Настрой оформление: ")}>
+              <${Icon} name="palette" /> Настроить интерфейс
+            </button>
             <button type="button" class="assistant-suggest-chip" onClick=${() => setText("Создай персонажа: ")}>
               <${Icon} name="user-plus" /> Создать персонажа
             </button>
@@ -799,9 +802,6 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
             </button>
             <button type="button" class="assistant-suggest-chip" onClick=${() => setText("Объясни последний ответ модели")}>
               <${Icon} name="help-circle" /> Объяснить ответ
-            </button>
-            <button type="button" class="assistant-suggest-chip" onClick=${() => setText("Подбери подходящую тему оформления")}>
-              <${Icon} name="palette" /> Подобрать тему
             </button>
           </div>
         </div>`}

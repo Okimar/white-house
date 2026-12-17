@@ -88,17 +88,21 @@ function Panel({ anchor, items, onClose }) {
   }, []);
 
   const body = (item) => html`
-    ${item.icon && (item.emoji ? html`<span class="menu-emoji">${item.icon}</span>` : html`<${Icon} name=${item.icon} />`)}
+    ${item.avatar
+      ? html`<img class="speaker-avatar" src=${item.avatar} alt="" />`
+      : item.icon && (item.emoji ? html`<span class="menu-emoji">${item.icon}</span>` : html`<${Icon} name=${item.icon} />`)}
     <span class="menu-label">${item.label}</span>`;
   return html`<div ref=${panel} class="menu" data-slot="menu" role="menu" aria-orientation="vertical"
     aria-label=${anchor.getAttribute("aria-label") || "Меню"} tabindex="-1">
-    ${items.filter(Boolean).map((item, i) => (item.href
-      ? html`<a key=${i} role="menuitem" class=${(item.danger ? "danger-text" : "") + (item.muted ? " muted-item" : "")} href=${item.href}
-          download=${item.download} title=${item.title || item.label} onClick=${onClose}>${body(item)}</a>`
-      : html`<button key=${i} type="button" role="menuitem" disabled=${item.disabled}
-          aria-disabled=${item.disabled ? "true" : undefined}
-          class=${(item.danger ? "danger-text" : "") + (item.muted ? " muted-item" : "")} title=${item.title || item.label}
-          onClick=${() => { onClose(); item.onClick(); }}>${body(item)}</button>`))}
+    ${items.filter(Boolean).map((item, i) => (item.divider
+      ? html`<div key=${i} class="menu-sep" role="separator"></div>`
+      : item.href
+        ? html`<a key=${i} role="menuitem" data-slot=${item.slot || undefined} class=${(item.danger ? "danger-text" : "") + (item.muted ? " muted-item" : "")} href=${item.href}
+            download=${item.download} title=${item.title || item.label} onClick=${onClose}>${body(item)}</a>`
+        : html`<button key=${i} type="button" role="menuitem" data-slot=${item.slot || undefined} disabled=${item.disabled}
+            aria-disabled=${item.disabled ? "true" : undefined}
+            class=${(item.danger ? "danger-text" : "") + (item.muted ? " muted-item" : "")} title=${item.title || item.label}
+            onClick=${() => { onClose(); item.onClick(); }}>${body(item)}</button>`))}
   </div>`;
 }
 

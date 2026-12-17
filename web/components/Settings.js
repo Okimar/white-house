@@ -48,6 +48,7 @@ export function Settings({ settings, themes, deletedThemes, characters, initialT
   const restoring = useRef(!initialTab); // a tab was just switched: scroll events are not the user's yet
   const chooseTab = (id) => { restoring.current = true; setTab(id); view.current.tab = id; saveView(view.current); };
   useEffect(() => { view.current.tab = tab; saveView(view.current); }, []);
+  useEffect(() => { if (initialTab && TABS.some(([id]) => id === initialTab)) chooseTab(initialTab); }, [initialTab]);
   const layout = useLayout(); // menu on top / at the side: a choice of this device
   const [connections, setConnections] = useState([]); // for the pictures tab
   const [userName, setUserName] = useState(settings.user_name || "");

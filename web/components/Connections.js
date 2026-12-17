@@ -222,6 +222,7 @@ function ConnectionEditor({ conn, catalog, connections, reveal, onSaved, onRemov
   const [log, setLog] = useState([]);
   const [busy, setBusy] = useState(""); // "" | "inspect" | "probe"
   const [savingParams, setSavingParams] = useState(false);
+  const [resettingCache, setResettingCache] = useState(false);
 
   const say = (text, kind = "") => setLog((l) => [...l.slice(-7), { text, kind, at: new Date().toLocaleTimeString() }]);
 
@@ -300,6 +301,22 @@ function ConnectionEditor({ conn, catalog, connections, reveal, onSaved, onRemov
     finally { setSavingParams(false); }
   };
 
+  const resetCache = async () => {
+    if (resettingCache) return;
+    setResettingCache(true);
+    try {
+      await api.post(`/connections/${conn.id}/reset-cache`, {});
+      say("Кэш промпта сброшен — следующий запрос обновит начало промпта", "ok");
+      notify("Кэш сброшен — следующий запрос обновит начало промпта", "ok");
+      onSaved();
+    } catch (err) {
+      say(err.message, "err");
+      onError(err.message);
+    } finally {
+      setResettingCache(false);
+    }
+  };
+
   const remove = async () => {
     if (!(await ask(`Удалить подключение «${conn.name}»? Все сохранённые для него ключи будут стёрты. Чаты, которые использовали это подключение, вернутся к основному.`, { ok: "Удалить", danger: true }))) return;
     await api.del(`/connections/${conn.id}`).catch((e) => onError(e.message));
@@ -358,7 +375,8 @@ function ConnectionEditor({ conn, catalog, connections, reveal, onSaved, onRemov
       </div>
 
       <${Console} catalog=${catalog} kind=${conn.kind} params=${params} info=${info}
-        onSet=${setParam} onDrop=${dropParam} onError=${onError} />
+        onSet=${setParam} onDrop=${dropParam} onResetCache=${resetCache}
+        resettingCache=${resettingCache} onError=${onError} />
       ${(params.api_mode ?? "chat") === "text" && html`<${TextModeTemplate} catalog=${catalog} kind=${conn.kind}
         params=${params} info=${info} onSet=${setParam} onDrop=${dropParam} onError=${onError} />`}
       <${FallbackSteps} conn=${conn} connections=${connections} steps=${params.fallbacks || []}
@@ -479,7 +497,7 @@ function verdict(spec, info) {
   return info.params.includes(spec.id) ? "yes" : "no";
 }
 
-function Console({ catalog, kind, params, info, onSet, onDrop, onError }) {
+function Console({ catalog, kind, params, info, onSet, onDrop, onResetCache, resettingCache, onError }) {
   // The template setting lives in its own folded section (TextModeTemplate), only for text mode.
   const specs = useMemo(() => catalog.settings.params.filter((p) => p.kinds.includes(kind) && p.type !== "template"), [catalog, kind]);
   const templates = [];
@@ -494,6 +512,13 @@ function Console({ catalog, kind, params, info, onSet, onDrop, onError }) {
             ${items.map((p) => html`<${ParamRow} key=${p.id} spec=${p} value=${params[p.id]} on=${p.id in params}
               mark=${verdict(p, info)} limit=${info?.limits?.[p.id]} templates=${templates}
               onSet=${onSet} onDrop=${onDrop} />`)}
+            ${gid === "cache" && onResetCache && html`
+              <div class="conn-cache-reset" data-slot="conn-cache-reset">
+                <button type="button" data-slot="conn-reset-cache" disabled=${resettingCache} onClick=${onResetCache}>
+                  <${Icon} name="refresh-cw" /> ${resettingCache ? "Сбрасываю…" : "Сбросить кэш"}
+                </button>
+                <span class="hint">Сбросит замороженное начало промпта («Память++»: оглавление, развитие, закреплённые записи) — на следующем запросе кэш пересоберётся со свежими данными.</span>
+              </div>`}
           </fieldset>`;
       })}
     </div>`;

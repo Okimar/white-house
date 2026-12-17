@@ -164,11 +164,13 @@ def line(row: dict[str, Any], status: str, knows: list[str], note: str, who: str
 
 
 def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[str, Any]], scan: list[str],
-               *, recalled_ids: set[str] | None = None) -> None:
-    """The speaker's pinned records after their card and active relevant records in the memory spot."""
+               *, recalled_ids: set[str] | None = None, depth_for_dynamic: int | None = None,
+               skip_pinned: bool = False) -> list[Extra]:
+    """The speaker's pinned records after their card and active relevant records (at `depth` when cache-safe,
+    else in the memory spot). Returns any pinned extras built on this call."""
     settings = api.settings
     if not threads_on(settings):
-        return
+        return []
     ctx = api.ctx
     db = ctx.db
     chat_id = job.chat["id"]
@@ -176,7 +178,7 @@ def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[
     index = {m["id"]: i for i, m in enumerate(history)}
     items = on_branch(db, chat_id, set(index), quests=quests_on(settings))
     if not items:
-        return
+        return []
     persona = persona_ids(ctx, chat_id)
     me = next((m for m in prompt.members if m.is_me), None)
     if prompt.impersonate:
@@ -185,7 +187,7 @@ def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[
         others_m = [m for m in prompt.members if not m.is_me]
         primary = next((m for m in prompt.members if m.primary), others_m[0] if others_m else None)
         if primary is None:
-            return
+            return []
         speakers = persona if primary.is_me else {primary.character_id}
         owner, name = primary.character_id, primary.name
     flags = store.member_flags(db, chat_id)
@@ -204,15 +206,18 @@ def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[
             others.append(item)
     known = names(ctx, chat_id)
     number = {m["id"]: int(m["depth"]) + 1 for m in history}
-    if pinned:
+    pinned_extras: list[Extra] = []
+    if pinned and not skip_pinned:
         pinned.sort(key=lambda v: (-v[0]["importance"], index[v[0]["anchor_id"]]))
         body = "\n".join(f"- [{kind_label(row['kind'])}] «{row['quote']}» (№{number[row['message_id']]})"
                          if row["message_id"] in number else f"- [{kind_label(row['kind'])}] «{row['quote']}»"
                          for row, *_ in pinned[:MAX_PINNED])
-        prompt.extras.append(Extra(
+        vow_extra = Extra(
             text=f"[Клятвы и принципы {name} — в силе, пока не нарушены; {name} держится их]\n{body}",
             source=f"plugin:memory:vows:{owner or 'user'}", label=f"Закреплено: {name}",
-            place="after_card" if owner else "memory", owner=owner, drop_rank=PINNED_DROP_RANK))
+            place="after_card" if owner else "memory", owner=owner, drop_rank=PINNED_DROP_RANK)
+        pinned_extras.append(vow_extra)
+        prompt.extras.append(vow_extra)
     chosen: list[tuple[dict[str, Any], str, list[str], str]] = []
     if recalled_ids is not None:
         chosen = [item for item in others if item[0]["id"] in recalled_ids]
@@ -228,7 +233,10 @@ def contribute(api: Any, cache: store.VectorCache, job: Any, history: list[dict[
             text=f"[Слово и нити — что было обещано, сказано и доверено; что из этого знает {name}, статус на сейчас]\n"
                  f"{body}",
             source=f"plugin:memory:threads:{owner or 'user'}", label=f"Слово и нити: {name}",
+            place="depth" if depth_for_dynamic is not None else "memory",
+            depth=depth_for_dynamic if depth_for_dynamic is not None else 0,
             drop_rank=THREADS_DROP_RANK))
+    return pinned_extras
 
 
 def relevant(api: Any, cache: store.VectorCache, job: Any, history: list[dict[str, Any]], index: dict[str, int],

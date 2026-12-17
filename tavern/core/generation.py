@@ -61,6 +61,10 @@ class GenerationJob:
     # The reply's ONE meaning request (services/character_tree.Meaning: block scores and the query vectors), for
     # plugins in chat.before_generate. None when the job was not made by the chat service.
     meaning: Any = None
+    # Prompt KV-cache coordination: connection id, user-bumped cache epoch, and whether prefix cache is protected.
+    connection_id: str = ""
+    cache_epoch: int = 0
+    preserve_cache: bool = True
 
     def think(self, text: str) -> None:
         self.reasoning.append(text)

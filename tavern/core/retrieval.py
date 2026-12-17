@@ -429,11 +429,14 @@ def select_blocks(
         if block_id not in hits:
             return False
         since = now(block_id) - hits[block_id]
-        # Counted in messages, a swipe sees the same count as the reply it replaces: that is the same moment, not
-        # one message later, so it rolls and searches afresh.
-        if by_messages(block_id) and since <= 0:
+        # A hit recorded during the same turn (since <= 0, e.g. retry/regenerate on the same history)
+        # is not a carry-over from an earlier turn.
+        if since <= 0:
             return False
         return since <= by_id[block_id].get("sticky", 3)
+
+    def won_this_turn(block_id: str) -> bool:
+        return block_id in hits and hits[block_id] == now(block_id) and block_id not in missed
 
     def allowed(block_id: str) -> bool:
         """Delay, the kind of generation and the character filter: may this block go at all right now?"""
@@ -487,7 +490,7 @@ def select_blocks(
     def lucky(block_id: str) -> bool:
         """Chance roll for a freshly found green block; a failed one is remembered as a miss."""
         chance = by_id[block_id].get("chance", 100)
-        if chance >= 100 or (held(block_id) and block_id not in missed):
+        if chance >= 100 or (held(block_id) and block_id not in missed) or won_this_turn(block_id):
             return True
         if rng.random() * 100 < chance:
             return True
@@ -550,7 +553,7 @@ def select_blocks(
             if name in groups_taken:
                 winner = None
             else:
-                winner = next((m for m in members if held(m[1])), None) \
+                winner = next((m for m in members if held(m[1]) or won_this_turn(m[1])), None) \
                     or next((m for m in members if rules(m[1]).get("main")), None)
                 if winner is None:
                     weights = [max(0, int(rules(m[1]).get("weight", 100) or 0)) for m in members]

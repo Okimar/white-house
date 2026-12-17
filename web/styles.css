@@ -224,6 +224,34 @@ body { padding-top: var(--notice-h, 0px); box-sizing: border-box; }
   min-height: var(--tap-min); padding: 0 10px; border: 0; background: transparent;
   color: var(--accent); font-weight: 600; cursor: pointer;
 }
+.error-banner {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  max-width: calc(var(--chat-width) + 24px); width: calc(100% - 16px); margin: 4px auto 0;
+  padding: 6px 8px 6px 12px; border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--line));
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  font-size: var(--text-sm); color: var(--fg);
+}
+.error-banner > .icon { color: var(--danger); flex: none; }
+.error-banner-text { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+.error-banner-action {
+  min-height: var(--tap-min); padding: 0 12px; border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--line));
+  background: var(--panel); color: var(--fg); font-weight: 600; cursor: pointer; flex: none;
+}
+.error-banner-action:hover { background: var(--raised); }
+.prompt-error-notice {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  color: var(--fg);
+}
+.body-thinking-only { font-size: var(--text-sm); font-style: italic; }
+.conn-cache-reset {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line);
+}
+.conn-cache-reset button { flex: none; display: inline-flex; align-items: center; gap: 6px; }
+.conn-cache-reset .hint { flex: 1 1 220px; margin: 0; }
 
 .empty { margin: auto; padding: 24px 16px; max-width: min(440px, 100%); text-align: center; color: var(--muted); }
 
@@ -1149,7 +1177,7 @@ input.num { width: 4.5em; }
 .warn { color: var(--danger); border: 1px solid var(--danger); border-radius: var(--radius-sm); padding: 8px; }
 
 /* The assistant over the chat (stage 8б): a floating window, full width on a phone */
-.assistant { position: fixed; right: 16px; bottom: 112px; z-index: 15; width: min(420px, calc(100vw - 32px));
+.assistant { position: fixed; right: 16px; bottom: 112px; z-index: 30; width: min(420px, calc(100vw - 32px));
   height: min(560px, calc(100dvh - 128px)); display: flex; flex-direction: column; background: var(--dialog-bg);
   border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 8px 32px rgba(0, 0, 0, .24); overflow: hidden;
   overscroll-behavior: contain; animation: assistant-enter 180ms var(--ease-out); }
@@ -2393,6 +2421,7 @@ a.button.icon-btn:hover { color: var(--fg); }
 .app .main[data-density="compact"] .msg[data-slot="message"], .app .main[data-density="compact"] .msg {
   padding: 6px 10px; margin-bottom: 0; }
 .app .main[data-density="compact"] .chat-actions { max-width: none; padding: 2px 6px; }
+.app .main[data-density="compact"] .error-banner { max-width: none; width: calc(100% - 12px); }
 .app .main[data-density="compact"] .composer { padding: 4px 6px; padding-bottom: max(4px, env(safe-area-inset-bottom));
   flex-wrap: wrap; }
 /* The buttons under the chat (Дописать / Ответить, Пусть поговорят, Ответит: …): quiet text chips, no boxes
@@ -2406,6 +2435,12 @@ a.button.icon-btn:hover { color: var(--fg); }
 .app .main .chat-actions button:disabled { opacity: 0.45; }
 .app .main .chat-actions .speakers > .muted { font-size: var(--text-sm); padding-left: 4px; }
 .app .main .chat-actions .speaker-avatar { width: 22px; height: 22px; border-radius: 50%; }
+.app .main .chat-actions .speakers-toggle { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.app .main .chat-actions .speakers-toggle .icon { transition: transform 140ms ease-out; }
+.app .main .chat-actions .speakers-toggle[aria-expanded="true"] { background: color-mix(in srgb, var(--fg) 10%, transparent); color: var(--fg); }
+.app .main .chat-actions .speakers-toggle[aria-expanded="true"] .icon { transform: rotate(180deg); }
+.menu .menu-sep { height: 1px; background: var(--line); margin: 4px 8px; }
+.menu .speaker-avatar { width: 20px; height: 20px; border-radius: 50%; object-fit: cover; flex-shrink: 0; }
 /* entering / leaving reading mode: the two looks blend (main.js setReadingMode, document.startViewTransition) */
 ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 260ms;
   animation-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1); }
