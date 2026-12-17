@@ -894,9 +894,20 @@ def assemble(data: PromptInput) -> Prompt:
             for idx, (extra, entry) in enumerate(ordered):
                 if extra.place == "depth":
                     injections.append(_Injection(extra.depth, entry, cat=CAT_EXTRA, sub=idx))
-        elif reserved_dropped and data.max_context_tokens:
-            # No conditional memory item qualified/fit: return the provisionally reserved space to chat history.
+        if reserved_dropped and data.max_context_tokens:
+            # Return any unused portion of the provisional memory reserve to chat history,
+            # keeping raw chat contiguous and never restoring messages covered by a chosen summary/fragment.
+            covered_ids: set[str] = set()
+            for _, _, (extra, _) in chosen:
+                if extra.covers:
+                    first, last = extra.covers
+                    if first in history_ids and last in history_ids:
+                        low, high = sorted((history_ids.index(first), history_ids.index(last)))
+                        covered_ids.update(history_ids[low:high + 1])
             for entry in reversed(reserved_dropped):
+                msg_id = entry.source.removeprefix("message:")
+                if msg_id in covered_ids:
+                    break
                 if total() + _cost(entry) <= data.max_context_tokens:
                     messages.insert(0, entry)
                     dropped["messages"] = max(0, dropped["messages"] - 1)

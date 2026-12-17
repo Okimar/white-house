@@ -31,6 +31,7 @@ function plural(n, forms) {
   return forms[2];
 }
 const tokenWord = (n) => plural(n, ["токен", "токена", "токенов"]);
+const msgWord = (n) => plural(n, ["сообщение", "сообщения", "сообщений"]);
 
 function Part({ entry, ratio, onVersions, onError }) {
   const [open, setOpen] = useState(entry.text.length <= PREVIEW);
@@ -123,6 +124,12 @@ export function PromptView({ message, onClose, onError }) {
   const estimate = record ? record.entries.reduce((sum, e) => sum + tokens(e.text, ratio), 0) : 0;
   const reserve = meta.response_reserve || 0;
   const dropped = meta.dropped || {};
+  const chatMessages = record
+    ? record.entries.filter((e) => e.kind === "message" && String(e.source || "").startsWith("message:"))
+    : [];
+  const firstMsgNum = chatMessages.length ? String(chatMessages[0].label || "").split(" ")[0] : "";
+  const lastMsgNum = chatMessages.length ? String(chatMessages[chatMessages.length - 1].label || "").split(" ")[0] : "";
+  const msgRange = firstMsgNum && lastMsgNum ? (firstMsgNum === lastMsgNum ? firstMsgNum : `${firstMsgNum}–${lastMsgNum}`) : "";
   const windowDropped = [
     dropped.messages > 0 ? `старых сообщений — ${dropped.messages}` : "",
     (dropped.members || []).length ? `карточки: ${dropped.members.join(", ")}` : "",
@@ -149,8 +156,8 @@ export function PromptView({ message, onClose, onError }) {
             ${failedReason && html`<div class="notice prompt-error-notice" role="alert">Запрос завершился ошибкой: ${failedReason}</div>`}
             <div>Пресет: <strong>${meta.preset_name}</strong> · модель: <strong>${meta.model || "—"}</strong>
               ${` (${meta.connection_name})`}</div>
-            <div>Примерно <strong class="tabular">${estimate}</strong> ${tokenWord(estimate)}${meta.max_context_tokens ? html` из <span class="tabular">${meta.max_context_tokens}</span>` : ""}${reserve ? html`, из них <span class="tabular">${reserve}</span> оставлено под ответ` : ""}
-              ${exact !== null && html` · точно: <strong class="tabular">${exact}</strong>`}</div>
+            <div>Примерно <strong class="tabular">${estimate}</strong> ${tokenWord(estimate)}${meta.max_context_tokens ? html` из <span class="tabular">${meta.max_context_tokens}</span>` : ""}${reserve ? html`, из них <span class="tabular">${reserve}</span> оставлено под ответ` : ""}${Math.abs(ratio - 1) >= 0.01 ? html` · калибровка ×<span class="tabular">${ratio.toFixed(2)}</span>` : ""}${exact !== null && html` · точно: <strong class="tabular">${exact}</strong>`}</div>
+            ${chatMessages.length > 0 && html`<div>Сообщений чата в запросе: <strong class="tabular">${chatMessages.length}</strong> ${msgWord(chatMessages.length)}${msgRange ? ` (${msgRange})` : ""}</div>`}
             ${windowDropped.length > 0 && html`<div class="notice">Не влезло в память модели: ${windowDropped.join("; ")}</div>`}
             ${(dropped.lore || []).length > 0 && html`<div class="notice">
               Не влезло в лимит лорбуков: ${dropped.lore.join(", ")}</div>`}

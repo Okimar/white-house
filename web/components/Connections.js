@@ -375,6 +375,7 @@ function ConnectionEditor({ conn, catalog, connections, reveal, onSaved, onRemov
       </div>
 
       <${Console} catalog=${catalog} kind=${conn.kind} params=${params} info=${info}
+        tokenRatio=${conn.token_ratio || 1}
         onSet=${setParam} onDrop=${dropParam} onResetCache=${resetCache}
         resettingCache=${resettingCache} onError=${onError} />
       ${(params.api_mode ?? "chat") === "text" && html`<${TextModeTemplate} catalog=${catalog} kind=${conn.kind}
@@ -497,7 +498,7 @@ function verdict(spec, info) {
   return info.params.includes(spec.id) ? "yes" : "no";
 }
 
-function Console({ catalog, kind, params, info, onSet, onDrop, onResetCache, resettingCache, onError }) {
+function Console({ catalog, kind, params, info, tokenRatio = 1, onSet, onDrop, onResetCache, resettingCache, onError }) {
   // The template setting lives in its own folded section (TextModeTemplate), only for text mode.
   const specs = useMemo(() => catalog.settings.params.filter((p) => p.kinds.includes(kind) && p.type !== "template"), [catalog, kind]);
   const templates = [];
@@ -517,7 +518,7 @@ function Console({ catalog, kind, params, info, onSet, onDrop, onResetCache, res
                 <button type="button" data-slot="conn-reset-cache" disabled=${resettingCache} onClick=${onResetCache}>
                   <${Icon} name="refresh-cw" /> ${resettingCache ? "Сбрасываю…" : "Сбросить кэш"}
                 </button>
-                <span class="hint">Сбросит замороженное начало промпта («Память++»: оглавление, развитие, закреплённые записи) — на следующем запросе кэш пересоберётся со свежими данными.</span>
+                <span class="hint">Сбросит замороженное начало промпта («Память++») и калибровку токенов${tokenRatio && Math.abs(tokenRatio - 1) >= 0.01 ? ` (сейчас ×${Number(tokenRatio).toFixed(2)})` : ""} — на следующем запросе кэш пересоберётся заново.</span>
               </div>`}
           </fieldset>`;
       })}
@@ -586,7 +587,7 @@ function ParamRow({ spec, value, on, mark, limit, templates, onSet, onDrop }) {
       <input type="range" min=${lo} max=${sliderMax} step=${spec.step} value=${current} disabled=${!on}
         onInput=${num} aria-label=${spec.label} />
       <input type="number" class="num" min=${lo} max=${hi} step=${spec.step} value=${current} disabled=${!on}
-        onChange=${num} aria-label=${spec.label + ", число"} />`;
+        onInput=${num} onChange=${num} aria-label=${spec.label + ", число"} />`;
   } else if (spec.type === "bool") {
     control = html`<${Select} value=${String(current)} disabled=${!on} aria-label=${spec.label}
       onChange=${(e) => onSet(spec.id, e.target.value === "true")}>

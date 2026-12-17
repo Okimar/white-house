@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from tavern.api.util import BadRequest, ctx_of, field, json_body
+from tavern.core import tokens
 from tavern.errors import AppError, NotFound
 from tavern.providers import catalog as services
 from tavern.providers import keys as K
@@ -28,8 +29,10 @@ def _public(ctx: Any, conn: dict[str, Any]) -> dict[str, Any]:
     keys = ctx.providers.keys(conn["id"])
     found = services.service_threshold(conn)
     epochs = ctx.settings.get("cache_epochs") or {}
+    ratio = tokens.ratio(ctx.settings.get(tokens.RATIO_KEY), conn["id"], conn.get("model") or "")
     return {**conn, "has_key": any(k["key"] for k in keys), "keys": K.public_keys(keys),
             "cache_epoch": int(epochs.get(conn["id"], 0)),
+            "token_ratio": ratio,
             "meaning_threshold": {"service": found[0], "value": found[1]} if found else None}
 
 
@@ -282,13 +285,19 @@ async def probe_settings(request: Request) -> JSONResponse:
 
 
 async def reset_cache(request: Request) -> JSONResponse:
-    """Bump this connection's prompt cache epoch so Memory++ refreshes its frozen prefix on the next reply."""
+    """Bump this connection's prompt cache epoch so Memory++ refreshes its frozen prefix on the next reply,
+    and clear any learned token calibration for this connection."""
     ctx = ctx_of(request)
     conn = ctx.connections.get(request.path_params["id"])
     epochs = dict(ctx.settings.get("cache_epochs") or {})
     epoch = int(epochs.get(conn["id"], 0)) + 1
     epochs[conn["id"]] = epoch
     ctx.settings.set("cache_epochs", epochs)
+    ratios = dict(ctx.settings.get(tokens.RATIO_KEY) or {})
+    prefix = f"{conn['id']}|"
+    cleaned = {k: v for k, v in ratios.items() if not k.startswith(prefix)}
+    if len(cleaned) != len(ratios):
+        ctx.settings.set(tokens.RATIO_KEY, cleaned)
     embed_cache = getattr(ctx, "_query_embed_cache", None)
     if embed_cache is not None:
         embed_cache.clear()

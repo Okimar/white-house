@@ -115,6 +115,30 @@ async def test_probe_reports_a_broken_connection(client, fake_llm):
     assert response.status_code == 502 and "sk-bad" not in response.text
 
 
+async def test_probe_does_not_retry_slow_failures_and_reset_cache_clears_ratio(client, ctx, fake_llm):
+    from tavern.core import tokens
+    from tavern.providers.openai_compat import _usage
+
+    # Proxy passing Anthropic cache fields alongside uncached prompt_tokens is summed properly
+    assert _usage({"prompt_tokens": 120, "cache_read_input_tokens": 50000, "completion_tokens": 10}).prompt_tokens == 50120
+    # Normal OpenAI usage (no Anthropic cache fields) is untouched
+    assert _usage({"prompt_tokens": 50120, "completion_tokens": 10}).prompt_tokens == 50120
+
+    # Connection with retries=5 still probes fast without retrying 500s on individual params
+    conn = await make(client, base_url="http://llm/v1", model="fake-model", params={"retries": 5, "retry_delay": 30.0})
+    fake_llm.rejected_params = {"min_p"}
+    data = (await client.post(f"/api/connections/{conn['id']}/probe", json={"names": ["min_p", "top_k"]})).json()
+    assert data["probe"]["min_p"] == "rejected" and data["probe"]["top_k"] == "ok"
+
+    # Poisoned/learned token_ratio is exposed on connection and cleared by reset-cache
+    ctx.settings.set(tokens.RATIO_KEY, {tokens.ratio_key(conn["id"], "fake-model"): 2.2})
+    listed = (await client.get("/api/connections")).json()["connections"]
+    assert next(c for c in listed if c["id"] == conn["id"])["token_ratio"] == 2.2
+    assert (await client.post(f"/api/connections/{conn['id']}/reset-cache", json={})).status_code == 200
+    listed_after = (await client.get("/api/connections")).json()["connections"]
+    assert next(c for c in listed_after if c["id"] == conn["id"])["token_ratio"] == 1.0
+
+
 async def test_chat_through_gemini_with_spent_first_key(client, ctx, fake_llm):
     fake_llm.key_status = {"spent": 429}
     fake_llm.queue("Hello from Gemini")

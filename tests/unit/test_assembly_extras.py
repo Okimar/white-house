@@ -97,10 +97,11 @@ def test_a_switched_off_memory_block_means_no_memory():
 def test_the_live_tail_is_not_cut_before_older_messages():
     """The reserve for memory would cut into the newest messages; the tail stops that."""
     msgs = history(30, size=30)
-    memory = [fragment(0)]
-    # one message ≈ 64 tokens (core/tokens.py: a Russian word of 5 letters is 2): the tail of 15 fits 1100
-    without = build(msgs, memory, max_context_tokens=1100, memory_reserve=400)
-    protected = build(msgs, memory, max_context_tokens=1100, memory_reserve=400, tail_from="m15")
+    # A memory fragment that actually uses ~260 tokens of the 400-token reserve
+    memory = [Extra("отрывок про 0 " + "слово " * 120, "plugin:memory:piece:0", "Отрывок 0", covers=("m0", "m0"))]
+    # one message ≈ 64 tokens (core/tokens.py: a Russian word of 5 letters is 2): the tail of 15 fits 1050, 16 do not
+    without = build(msgs, memory, max_context_tokens=1050, memory_reserve=400)
+    protected = build(msgs, memory, max_context_tokens=1050, memory_reserve=400, tail_from="m15")
     kept = lambda p: [e.source for e in p.entries if e.kind == "message"]  # noqa: E731
     assert len(kept(without)) < 15  # making room for memory ate into the newest messages
     assert all(f"message:m{i}" in kept(protected) for i in range(15, 30))
@@ -109,10 +110,27 @@ def test_the_live_tail_is_not_cut_before_older_messages():
 
 def test_the_reserve_is_kept_free_for_memory_while_messages_are_cut():
     msgs = history(30)
-    small = build(msgs, [fragment(0)], max_context_tokens=1000, memory_reserve=0)  # ≈ 84 tokens a message
-    reserved = build(msgs, [fragment(0)], max_context_tokens=1000, memory_reserve=200)
+    # ~130 tokens: does not fit in the slack left after raw history fills 1000, so it needs memory_reserve
+    mem = Extra("отрывок про 0 " + "слово " * 55, "plugin:memory:piece:0", "Отрывок 0", covers=("m0", "m0"))
+    small = build(msgs, [mem], max_context_tokens=1000, memory_reserve=0)  # ≈ 84 tokens a message
+    reserved = build(msgs, [mem], max_context_tokens=1000, memory_reserve=200)
     assert reserved.dropped["messages"] > small.dropped["messages"]  # more history left out to make room
+    assert "отрывок про 0" not in sent(small)
     assert "отрывок про 0" in sent(reserved)
+
+
+def test_unused_memory_reserve_is_reclaimed_when_chosen_memory_is_small():
+    """If memory_reserve is large (e.g. 15% of 100k) but chosen memory only uses a fraction,
+    the unused reserve is returned to chat history without restoring messages covered by chosen memory."""
+    msgs = history(30)
+    small_mem = Extra("Краткий сюжет до сих пор.", "plugin:memory:plot", "Сюжет", if_dropped=True)
+    plain = build(msgs, [], max_context_tokens=1200, memory_reserve=0)
+    with_mem = build(msgs, [small_mem], max_context_tokens=1200, memory_reserve=500)
+    assert "Краткий сюжет до сих пор." in sent(with_mem)
+    # Almost the full 1200-token window is used (at most 1 message difference for the tiny summary),
+    # instead of throwing away 490 unused reserve tokens (~6 messages).
+    assert with_mem.dropped["messages"] <= plain.dropped["messages"] + 1
+    assert with_mem.tokens <= 1200
 
 
 def test_an_extra_that_does_not_fit_the_reserve_is_named_as_dropped():

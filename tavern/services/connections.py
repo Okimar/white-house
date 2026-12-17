@@ -23,7 +23,8 @@ from tavern.providers import params as P
 from tavern.providers.base import ChatMessage, GenerationRequest, ModelInfo, Provider, ProviderError
 from tavern.services import spending
 
-PROBE_PARALLEL = 3
+PROBE_PARALLEL = 8
+PROBE_TIMEOUT = 15.0  # seconds per trial request so one slow/hanging parameter never stalls for 120s
 # Values sent when trying a setting: harmless, and different from "not sent".
 PROBE_VALUES: dict[str, Any] = {
     "temperature": 0.7, "top_p": 0.9, "top_k": 40, "min_p": 0.05, "top_a": 0.1, "typical_p": 0.9, "tfs": 0.9,
@@ -65,26 +66,43 @@ async def probe(
     (the trial failed for another reason, e.g. the limit ran out). Raises ProviderError when even
     a request with no settings fails: then the connection or model itself is broken."""
     wanted = [n for n in (names or probeable(connection["kind"])) if n in PROBE_VALUES]
-    provider = _Metered(ctx.providers.create(connection, fallbacks=False), ctx, connection, model)
+    # Never retry-loop inside probe trials: retries + retry_delay would multiply slow failures across all params.
+    probe_conn = {**connection, "params": {**(connection.get("params") or {}), "retries": 0}}
+    provider = _Metered(ctx.providers.create(probe_conn, fallbacks=False), ctx, connection, model)
     try:
-        await _try(provider, model, {})
+        try:
+            with anyio.fail_after(PROBE_TIMEOUT):
+                await _try(provider, model, {})
+        except TimeoutError:
+            raise ProviderError(f"Пробный запрос не ответил за {int(PROBE_TIMEOUT)} с", reason="network") from None
         results: dict[str, str] = {}
         limiter = anyio.Semaphore(PROBE_PARALLEL)
 
         async def one(name: str) -> None:
             async with limiter:
                 try:
-                    await _try(provider, model, {name: PROBE_VALUES[name]})
+                    with anyio.fail_after(PROBE_TIMEOUT):
+                        await _try(provider, model, {name: PROBE_VALUES[name]})
+                except TimeoutError:
+                    results[name] = "unknown"
                 except ProviderError as exc:
                     results[name] = "rejected" if exc.reason == "request" else "unknown"
                 else:
                     results[name] = "ok"
 
+        async def check_structured() -> None:
+            async with limiter:
+                try:
+                    with anyio.fail_after(PROBE_TIMEOUT * 2):
+                        results[STRUCTURED] = await _try_structured(provider, model)
+                except TimeoutError:
+                    results[STRUCTURED] = "unknown"
+
         async with anyio.create_task_group() as tg:
             for name in wanted:
                 tg.start_soon(one, name)
-        if names is None or STRUCTURED in names:
-            results[STRUCTURED] = await _try_structured(provider, model)
+            if names is None or STRUCTURED in names:
+                tg.start_soon(check_structured)
     finally:
         await provider.aclose()
     return ctx.connections.set_probe(connection["id"], model, results)

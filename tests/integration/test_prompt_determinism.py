@@ -239,3 +239,91 @@ async def test_memory_cannot_bust_prompt_prefix_cache_until_connection_reset_cac
     # Unknown connection id returns 404
     assert (await client.post("/api/connections/no-such-conn/reset-cache", json={})).status_code == 404
 
+
+async def test_larger_context_window_strictly_sends_more_messages_with_lore_memory_and_braille(client, ctx, fake_llm):
+    """Regression check: 15k -> 50k -> 100k context limits must strictly send MORE chat messages
+    (and drop FEWER) even with lorebooks, Memory++ (15% reserve), and Braille-space prompt regex active."""
+    ann = (await client.post("/api/characters", json={
+        "name": "Лира", "description": "Помощница в таверне.", "first_mes": "Привет!",
+    })).json()
+    conn = (await client.post("/api/connections", json={
+        "name": "fake", "base_url": "http://llm/v1", "model": "m",
+        "params": {"max_context_tokens": 15_000, "max_tokens": 1000},
+    })).json()
+    conn_id = conn["id"]
+    await client.put("/api/settings", json={"active_connection": conn_id})
+    chat = (await client.post("/api/chats", json={"character_id": ann["id"]})).json()["chat"]
+    chat_id = chat["id"]
+
+    # Add Braille-blank prompt regex (replaces spaces with \u2800 on outgoing prompt)
+    r_rule = await client.post("/api/regex/rules", json={
+        "name": "Braille spaces",
+        "find": "/ /g",
+        "replace": "\u2800",
+        "scope": "global",
+        "when": "prompt",
+        "places": ["user", "assistant"],
+        "enabled": True,
+    })
+    assert r_rule.status_code == 201, r_rule.text
+
+    # Add a lorebook and Memory++ with a short summary + 15% memory_percent
+    book = (await client.post("/api/lorebooks", json={"name": "Аркантея"})).json()["id"]
+    await client.post(f"/api/lorebooks/{book}/blocks", json={
+        "title": "Замок", "content": "Старый замок стоит на вершине скалы у моря. " * 20,
+        "keywords": ["замок"], "mode": "keywords",
+    })
+    await client.put("/api/lorebook-uses", json={"scope": "chat", "target": chat_id, "lorebook_ids": [book]})
+    assert (await client.post("/api/plugins/memory/enable", json={})).status_code == 200
+    await models_on(client, summaries=True, recall=False, memory_percent=15, memory_tokens=500)
+
+    # Populate 240 substantial RP messages (~450 tokens each with Braille spaces ≈ 110k+ total)
+    paragraph = "Мы шли через старый замок вдоль длинного каменного коридора, обсуждая дальнейший план действий. " * 9
+    for i in range(1, 241):
+        role = "user" if i % 2 else "assistant"
+        ctx.chats.add_message(
+            chat_id, role=role,
+            content=f"Ход {i}: {paragraph}",
+            parent_id=ctx.chats.get_chat(chat_id)["leaf_id"],
+            name="Элана" if role == "user" else "Лира",
+        )
+
+    # Set a short Memory++ plot summary so conditional memory triggers (`chosen` non-empty)
+    from tavern.builtin_plugins.memory import store
+    leaf_id = ctx.chats.get_chat(chat_id)["leaf_id"]
+    store.put_plot(ctx.db, chat_id, "Герои добрались до старого замка у моря.", leaf_id, "h1", by="auto")
+
+    async def measure(window: int) -> tuple[int, int, int]:
+        upd = await client.put(f"/api/connections/{conn_id}", json={
+            "params": {"max_context_tokens": window, "max_tokens": 1000},
+        })
+        assert upd.status_code == 200, upd.text
+        # Reset cache & ratio so each measurement uses clean base estimator
+        await client.post(f"/api/connections/{conn_id}/reset-cache", json={})
+        fake_llm.queue(f"Ответ при окне {window}")
+        await _wait(ctx, await client.post(f"/api/chats/{chat_id}/send", json={"text": f"Проверка окна {window} у замка"}))
+        msgs = (await client.get(f"/api/chats/{chat_id}/messages")).json()["messages"]
+        prompt = (await client.get(f"/api/messages/{msgs[-1]['id']}/prompt")).json()
+        sent_chat_msgs = [e for e in prompt["entries"] if e["kind"] == "message" and e["source"].startswith("message:")]
+        dropped_msgs = prompt["meta"]["dropped"]["messages"]
+        est = sum(tokens.count(e["text"]) for e in prompt["entries"])
+        # Remove the synthetic test turn so the history size stays identical for the next window
+        await client.delete(f"/api/messages/{msgs[-1]['id']}")
+        await client.delete(f"/api/messages/{msgs[-2]['id']}")
+        return len(sent_chat_msgs), dropped_msgs, est
+
+    sent_15k, drop_15k, tok_15k = await measure(15_000)
+    sent_50k, drop_50k, tok_50k = await measure(50_000)
+    sent_100k, drop_100k, tok_100k = await measure(100_000)
+
+    # Strictly monotonic: larger window -> strictly more chat messages sent & strictly fewer dropped
+    assert sent_15k < sent_50k < sent_100k, f"Expected monotonic sent counts, got {sent_15k}, {sent_50k}, {sent_100k}"
+    assert drop_15k > drop_50k > drop_100k, f"Expected monotonic dropped counts, got {drop_15k}, {drop_50k}, {drop_100k}"
+    # Confirm Braille regex actually transformed the prompt messages sent to the model
+    assert "\u2800" in fake_llm.requests[-1]["messages"][-1]["content"]
+    # Every window stays within its prompt budget (window - max_tokens) and reclaims unused memory_reserve (>88% full)
+    assert 12_000 <= tok_15k <= 14_000, f"15k budget utilization off: {tok_15k}"
+    assert 43_000 <= tok_50k <= 49_000, f"50k budget utilization off: {tok_50k}"
+    assert 87_000 <= tok_100k <= 99_000, f"100k budget utilization off: {tok_100k}"
+
+

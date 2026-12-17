@@ -176,10 +176,19 @@ def learn_ratio(ctx: AppContext, connection: dict[str, Any], provider: Any, sent
     (another model)."""
     if getattr(provider, "used", "") or any(m.images for m in sent):
         return
+    estimated = sum(estimate_tokens(m.content) for m in sent)
+    if estimated < tokens.MIN_LEARN_TOKENS or real <= 0:
+        return
+    # Reject implausible ratios (e.g. a caching/capping proxy reporting 52k for a 200k prompt -> 0.26,
+    # or an agent-wrapped proxy adding 10k hidden system tokens to a 4k prompt -> 3.4) so broken usage
+    # cannot halve or triple the user's configured context window.
+    raw_ratio = real / estimated
+    if not (0.65 <= raw_ratio <= 2.8):
+        return
     store = dict(ctx.settings.get(tokens.RATIO_KEY) or {})
     key = tokens.ratio_key(connection["id"], connection["model"])
     old = store.get(key) if isinstance(store.get(key), (int, float)) else None
-    new = tokens.learn(old, sum(estimate_tokens(m.content) for m in sent), real)
+    new = tokens.learn(old, estimated, real)
     if new is None or new == old:
         return
     store[key] = new

@@ -30,11 +30,13 @@ _RUNS = re.compile(
     r"|(?P<nl>\n+)"
     r"|(?P<sp>[ \t\r\f\v]+)"
     r"|(?P<word>[^\W\d_]+)"
+    r"|(?P<apunct>[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~«»—–…№]+)"
     r"|(?P<sym>[^\w\s]+)"
 )
 LATIN_LETTERS = 7.0  # letters per token in a Latin word (most English words are one token)
 CYRILLIC_LETTERS = 3.5
-PUNCTUATION = 0.75  # a run of punctuation often merges with its neighbours
+PUNCTUATION = 0.75  # a run of ASCII/common punctuation often merges with its neighbours
+UNICODE_SYMBOL = 1.5  # non-ASCII symbols (Braille blanks \u2800, emoji, dingbats): 3-4 UTF-8 bytes -> 1-2+ tokens each
 # Tuned 2026-11-17 on the owner's real prompt (504 pieces, ~150k characters) against the Gemma tokenizer SillyTavern
 # uses for Gemini models: +1.5 % overall, ~5 % per piece (it was +25 % with 5 letters a token for Latin words).
 OTHER_LETTERS = 2.5  # Greek, Arabic, Hebrew, Indic…: costly everywhere
@@ -42,7 +44,7 @@ DIGITS = 3  # numbers are split into groups of up to three digits
 SPACES = 4  # a long run of spaces (indentation): one token per four; a single space rides with the next word
 
 RATIO_KEY = "token_ratio"  # settings: {"<connection id>|<model>": ratio}
-RATIO_MIN, RATIO_MAX = 0.5, 3.0
+RATIO_MIN, RATIO_MAX = 0.75, 2.5
 LEARN_RATE = 0.3  # weight of the newest reply in the running ratio
 # Ignore <3% reply-to-reply tokenizer noise once calibrated so prompt_budget does not oscillate between retries/turns.
 RATIO_DEADBAND = 0.03
@@ -75,8 +77,10 @@ def count(text: str) -> int:
             total += size // SPACES if size > 1 else 0
         elif kind == "word":
             total += math.ceil(size / OTHER_LETTERS)
-        else:  # punctuation, symbols, emoji: a run of the same kind is often one token, mixed ones more
+        elif kind == "apunct":
             total += PUNCTUATION * max(1, math.ceil(size / 2))
+        else:  # non-ASCII symbols, Braille blanks (\u2800), emoji: multi-byte sequences cost 1-2+ tokens each
+            total += UNICODE_SYMBOL * size
     return max(1, int(total))
 
 

@@ -60,6 +60,23 @@ async def test_the_learned_ratio_does_not_shrink_the_lorebook_budget(client, ctx
     assert dropped[0] > 0 and dropped[0] == dropped[1]
 
 
+async def test_implausible_proxy_usage_does_not_poison_token_ratio(client, ctx, fake_llm):
+    """Proxies that report capped/cached prompt_tokens (e.g. 0.26x) or add 10k hidden system tokens (3.4x)
+    must not poison token_ratio and halve/double the user's configured context window."""
+    connection_id, chat_id = await setup(client, max_context_tokens=15_000, max_tokens=500)
+    # 1. Proxy reports ~0.26x of actual estimated prompt tokens
+    fake_llm.token_scale = 0.26
+    fake_llm.queue("Low usage reply.")
+    await send(client, ctx, chat_id, "test low")
+    assert tokens.ratio(ctx.settings.get(tokens.RATIO_KEY), connection_id, "m") == 1.0
+
+    # 2. Proxy adds massive hidden overhead (~3.4x of estimated tokens)
+    fake_llm.token_scale = 3.4
+    fake_llm.queue("High usage reply.")
+    await send(client, ctx, chat_id, "test high")
+    assert tokens.ratio(ctx.settings.get(tokens.RATIO_KEY), connection_id, "m") == 1.0
+
+
 async def test_without_a_window_nothing_is_reserved(client, ctx, fake_llm):
     _, chat_id = await setup(client, max_tokens=500)
     fake_llm.queue("Hello.")

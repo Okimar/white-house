@@ -484,7 +484,13 @@ def _response_format(fmt: dict[str, Any]) -> dict[str, Any]:
 
 
 def _usage(raw: dict[str, Any]) -> Usage:
-    return Usage(int(raw.get("prompt_tokens") or 0), int(raw.get("completion_tokens") or 0))
+    prompt = int(raw.get("prompt_tokens") or 0)
+    # Some OpenAI-compatible proxies for Claude report only uncached tokens in prompt_tokens
+    # while passing Anthropic's cache_read_input_tokens / cache_creation_input_tokens separately.
+    extra_cache = int(raw.get("cache_read_input_tokens") or 0) + int(raw.get("cache_creation_input_tokens") or 0)
+    if extra_cache and prompt < extra_cache:
+        prompt += extra_cache
+    return Usage(prompt, int(raw.get("completion_tokens") or 0))
 
 
 def direct_connection(base_url: str) -> bool:

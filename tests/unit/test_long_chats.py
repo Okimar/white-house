@@ -45,6 +45,10 @@ def test_counts_follow_the_script():
     assert tokens.count("我们今天去公园") == 7  # one per CJK character
     assert tokens.count("1234567") == 3  # digits in groups of three
     assert tokens.count("a\n\n\nb") == 3  # a run of line breaks is one
+    # Braille blanks (\u2800) and emoji are multi-byte non-ASCII symbols, not cheap ASCII spaces/punctuation
+    plain_ru = "Привет как дела"
+    braille_ru = plain_ru.replace(" ", "\u2800")
+    assert tokens.count(braille_ru) >= tokens.count(plain_ru) + 3
 
 
 def test_counts_are_remembered_per_text():
@@ -75,9 +79,15 @@ def test_a_too_high_ratio_comes_down_even_when_the_window_keeps_prompts_small():
 
 
 def test_the_stored_ratio_turns_the_window_into_estimated_tokens():
-    store = {tokens.ratio_key("c1", "m"): 1.25, tokens.ratio_key("c1", "bad"): "x", tokens.ratio_key("c1", "big"): 9}
+    store = {
+        tokens.ratio_key("c1", "m"): 1.25,
+        tokens.ratio_key("c1", "bad"): "x",
+        tokens.ratio_key("c1", "big"): 9,
+        tokens.ratio_key("c1", "poisoned_low"): 0.5001,
+    }
     assert tokens.ratio(store, "c1", "m") == 1.25
     assert tokens.ratio(store, "c1", "bad") == 1.0 and tokens.ratio(store, "c1", "big") == 1.0
+    assert tokens.ratio(store, "c1", "poisoned_low") == 1.0  # old poisoned 0.5 values auto-ignored
     assert tokens.ratio(None, "c2", "m") == 1.0
     assert tokens.window(8000, 1.25) == 6400 and tokens.window(0, 2.0) == 0
 
