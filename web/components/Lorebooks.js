@@ -206,11 +206,10 @@ export function LorebookEditor({ bookId, settings, chatId = null, connected = ""
         ${book === null && html`<${Pending} />`}
         ${book && html`<div class="book-head-card" data-slot="book-head-card">
           <div class="row book-head" data-slot="book-head">
-            <label class="grow">Название
+            <label class="grow stack">Название
               <input key=${"n" + revision} value=${book.name} onBlur=${(e) => saveField("name", e.target.value.trim())} /></label>
-            <label class="grow">Описание
-              <span class="hint">Для себя, модели не передаётся</span>
-              <input key=${"d" + revision} value=${book.description} onBlur=${(e) => saveField("description", e.target.value)} /></label>
+            <label class="grow stack">Описание
+              <input key=${"d" + revision} value=${book.description} placeholder="Для себя, модели не передаётся" onBlur=${(e) => saveField("description", e.target.value)} /></label>
           </div>
           <div class="row book-head-sub">
             <button type="button" class="book-connected-pill" data-slot="book-connected" aria-expanded=${placesOpen}

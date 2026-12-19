@@ -1166,11 +1166,17 @@ input.num { width: 4.5em; }
 .setting-row textarea { width: min(100%, 420px); }
 .plugin-list { display: flex; flex-direction: column; gap: 8px; }
 .list li.plugin-card { display: block; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 12px; }
-.plugin-install { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
+.plugin-install { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 8px; }
 .plugin-install-form { display: flex; flex: 1 1 280px; gap: 8px; align-items: flex-end; min-width: 0; }
 .plugin-install-form .stack { flex: 1 1 auto; min-width: 0; }
 .plugin-install-form input { width: 100%; box-sizing: border-box; min-width: 0; }
 .plugin-install button { flex: none; white-space: nowrap; }
+@media (max-width: 560px) {
+  .plugin-install { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: stretch; }
+  .plugin-install-form { display: contents; }
+  .plugin-install-form .stack { grid-column: 1 / -1; }
+  .plugin-install button { width: 100%; }
+}
 .plugin-card[data-enabled="true"] { border-color: var(--accent); }
 .plugin-card .row { flex-wrap: wrap; gap: 8px; }
 .plugin-switch { display: flex; align-items: center; gap: 8px; min-height: 32px; }
