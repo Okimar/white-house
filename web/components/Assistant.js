@@ -970,29 +970,34 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
       data-slot="assistant" role="dialog" aria-label="Помощник" onClick=${handleSheetTap}>
     <div class="assistant-head" data-slot="assistant-head" onPointerDown=${drag}>
       <strong class="assistant-title"><${Icon} name="wand" /> <span class="assistant-title-text">Помощник</span></strong>
-      ${!folded && html`<button class="assistant-conv-btn" aria-label="Беседы" aria-expanded=${listOpen} data-slot="assistant-conv-btn"
+      ${!folded && html`<button type="button" class="assistant-conv-btn" aria-label="Беседы" aria-expanded=${listOpen} data-slot="assistant-conv-btn"
+          title=${currentTitle}
           onClick=${() => { setShowSettings(false); setListOpen(!listOpen); }}>
-        <span>${anyRunning && !currentRunning ? html`<span class="assistant-running">● </span>` : ""}${currentTitle}</span><${Icon} name="chevron-down" /></button>
-      <${IconButton} icon="plus" label="Новая беседа" onClick=${() => { setShowSettings(false); setListOpen(false); setConvId(""); }} />
-      <${IconButton} icon="settings" label=${showSettings ? "Скрыть настройки" : "Настройки помощника"}
-        class=${showSettings ? "is-active" : ""}
-        onClick=${() => { setListOpen(false); setShowSettings(!showSettings); }} />
-      <${MenuButton} label="Ещё" items=${() => [
-        { icon: "settings", label: showSettings ? "Скрыть настройки" : "Настройки", onClick: () => { setListOpen(false); setShowSettings(!showSettings); } },
-        convId && { icon: "download", label: "Выгрузить беседу в файл", href: `/api/assistant/chats/${convId}/export` },
-        { icon: "file-up", label: "Загрузить беседу из файла", onClick: () => importInput.current?.click() },
-        { icon: "trash-2", label: "Удалить беседу", danger: true, disabled: !convId || Boolean(runId), onClick: () => deleteChat() },
-      ]} />`}
+        <span>${anyRunning && !currentRunning ? html`<span class="assistant-running">● </span>` : ""}${currentTitle}</span><${Icon} name="chevron-down" size="14" /></button>
+      <div class="assistant-head-actions">
+        <${IconButton} icon="plus" label="Новая беседа" onClick=${() => { setShowSettings(false); setListOpen(false); setConvId(""); }} />
+        <${IconButton} icon="settings" label=${showSettings ? "Скрыть настройки" : "Настройки помощника"}
+          class=${showSettings ? "is-active" : ""}
+          onClick=${() => { setListOpen(false); setShowSettings(!showSettings); }} />
+        <${MenuButton} label="Ещё" items=${() => [
+          convId && { icon: "download", label: "Выгрузить беседу в файл", href: `/api/assistant/chats/${convId}/export` },
+          { icon: "file-up", label: "Загрузить беседу из файла", onClick: () => importInput.current?.click() },
+          { icon: "trash-2", label: "Удалить беседу", danger: true, disabled: !convId || Boolean(runId), onClick: () => deleteChat() },
+        ]} />
+        <${IconButton} class="only-wide" icon=${wide ? "minimize-2" : "maximize-2"}
+          label=${wide ? "Обычный размер окна" : "Расширить окно"} onClick=${toggleWide} />
+        <${IconButton} class="only-wide" icon="minus" label="Свернуть" onClick=${() => setFolded(true)} />
+        <${IconButton} icon="x" label="Закрыть" onClick=${onClose} />
+      </div>`}
       ${folded && html`<button type="button" class="assistant-folded-chip" aria-label=${"Развернуть: " + currentTitle}
           onClick=${() => setFolded(false)}>
         ${(currentRunning || anyRunning) && html`<span class="assistant-running">● </span>`}
         <span class="assistant-folded-title">${currentTitle}</span>
-      </button>`}
-      <span class="spacer"></span>
-      ${!folded && html`<${IconButton} class="only-wide" icon=${wide ? "minimize-2" : "maximize-2"}
-        label=${wide ? "Обычный размер окна" : "Расширить окно"} onClick=${toggleWide} />`}
-      <${IconButton} icon=${folded ? "maximize-2" : "minus"} label=${folded ? "Развернуть" : "Свернуть"} onClick=${() => setFolded(!folded)} />
-      <${IconButton} icon="x" label="Закрыть" onClick=${onClose} />
+      </button>
+      <div class="assistant-head-actions">
+        <${IconButton} icon="maximize-2" label="Развернуть" onClick=${() => setFolded(false)} />
+        <${IconButton} icon="x" label="Закрыть" onClick=${onClose} />
+      </div>`}
     </div>
     ${!folded && html`
       ${showSettings && overview && html`<${AssistantSettings} overview=${overview} onError=${onError}
@@ -1064,34 +1069,40 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
         <small class="muted">Текст читаю целиком, до ${TEXT_LIMIT}. Картинки видят не все модели.</small>
       </div>`}
       <form class="assistant-input" data-slot="assistant-input" hidden=${subView} onSubmit=${send}>
-        <${IconButton} type="button" icon="paperclip" label="Приложить файл или картинку" disabled=${uploading} onClick=${attachMenu} />
-        <${IconButton} type="button" icon=${transcribing ? "loader-circle" : recording ? "mic-off" : "mic"}
-          class=${"assistant-mic" + (recording ? " recording" : "")} data-slot="assistant-mic"
-          aria-pressed=${recording}
-          label=${transcribing ? "Распознавание речи…" : recording ? "Остановить диктовку" : "Диктовка голосом"}
-          title=${transcribing ? "Распознавание речи…" : recording ? "Нажмите, чтобы остановить запись" : "Надиктовать просьбу голосом"}
-          disabled=${transcribing}
-          onClick=${toggleDictation} />
-        ${(pluginUi?.assistantButtons || []).filter((b) => (typeof b.show === "function" ? b.show() : b.show !== false)).map((b, i) => {
-          const icon = typeof b.icon === "function" ? b.icon() : b.icon;
-          const title = typeof b.title === "function" ? b.title() : b.title;
-          return html`<button key=${b.owner ? b.owner + i : i} type="button" class="icon-btn assistant-plugin-btn"
-            data-slot="assistant-plugin-button" data-plugin=${b.owner || ""} title=${title} aria-label=${title}
-            disabled=${uploading || Boolean(runId && !working)} onClick=${() => b.onClick()}>
-            ${typeof icon === "string" && !/[\s\uD800-\uDFFF]/.test(icon) ? html`<${Icon} name=${icon} />` : icon}
-          </button>`;
-        })}
-        <textarea ref=${inputRef} rows="2" value=${text} aria-label="Просьба помощнику" enterkeyhint="send"
+        <textarea ref=${inputRef} rows="1" value=${text} aria-label="Просьба помощнику" enterkeyhint="send"
           placeholder=${working ? "Дописать в план…" : liveQuestions ? "Или ответьте своими словами…" : "Что сделать?"}
           onInput=${(e) => setText(e.target.value)}
           onPaste=${onPaste}
           onKeyDown=${(e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) send(e); }}></textarea>
-        ${working && (text.trim() || files.length > 0) && html`<${IconButton} class="primary" type="submit" icon="send-horizontal" label="Добавить в план" />`}
-        ${runId
-          ? html`<button type="button" class="assistant-stop-btn" aria-label="Остановить работу помощника" disabled=${stopping} onClick=${stop}>
-              <${Icon} name=${stopping ? "loader-circle" : "square"} class=${stopping ? "state-spinner" : ""} /> ${stopping ? "Останавливаю…" : "Стоп"}
-            </button>`
-          : html`<${IconButton} class="primary" type="submit" icon="send-horizontal" label="Отправить" disabled=${!text.trim() && files.length === 0} />`}
+        <div class="assistant-input-bar">
+          <div class="assistant-input-tools">
+            <${IconButton} type="button" icon="paperclip" label="Приложить файл или картинку" disabled=${uploading} onClick=${attachMenu} />
+            <${IconButton} type="button" icon=${transcribing ? "loader-circle" : recording ? "mic-off" : "mic"}
+              class=${"assistant-mic" + (recording ? " recording" : "")} data-slot="assistant-mic"
+              aria-pressed=${recording}
+              label=${transcribing ? "Распознавание речи…" : recording ? "Остановить диктовку" : "Диктовка голосом"}
+              title=${transcribing ? "Распознавание речи…" : recording ? "Нажмите, чтобы остановить запись" : "Надиктовать просьбу голосом"}
+              disabled=${transcribing}
+              onClick=${toggleDictation} />
+            ${(pluginUi?.assistantButtons || []).filter((b) => (typeof b.show === "function" ? b.show() : b.show !== false)).map((b, i) => {
+              const icon = typeof b.icon === "function" ? b.icon() : b.icon;
+              const title = typeof b.title === "function" ? b.title() : b.title;
+              return html`<button key=${b.owner ? b.owner + i : i} type="button" class="icon-btn assistant-plugin-btn"
+                data-slot="assistant-plugin-button" data-plugin=${b.owner || ""} title=${title} aria-label=${title}
+                disabled=${uploading || Boolean(runId && !working)} onClick=${() => b.onClick()}>
+                ${typeof icon === "string" && !/[\s\uD800-\uDFFF]/.test(icon) ? html`<${Icon} name=${icon} />` : icon}
+              </button>`;
+            })}
+          </div>
+          <div class="assistant-input-send">
+            ${working && (text.trim() || files.length > 0) && html`<${IconButton} class="primary" type="submit" icon="send-horizontal" label="Добавить в план" />`}
+            ${runId
+              ? html`<button type="button" class="assistant-stop-btn" aria-label="Остановить работу помощника" disabled=${stopping} onClick=${stop}>
+                  <${Icon} name=${stopping ? "loader-circle" : "square"} class=${stopping ? "state-spinner" : ""} /> ${stopping ? "Останавливаю…" : "Стоп"}
+                </button>`
+              : html`<${IconButton} class="primary" type="submit" icon="send-horizontal" label="Отправить" disabled=${!text.trim() && files.length === 0} />`}
+          </div>
+        </div>
       </form>`}
   </section>`;
 }

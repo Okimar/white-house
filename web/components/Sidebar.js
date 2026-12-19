@@ -133,7 +133,7 @@ export function Sidebar({ characters, chats, chatId, onOpenChat, onNewChat, onPi
         <div class="section-head">
           ${sideMode
             ? html`<button type="button" class="section-toggle" aria-expanded=${chatsOpen ? "true" : "false"} onClick=${() => toggleSide("chats")}>
-                <${Icon} name="chevron-down" class="section-chevron" />
+                <${Icon} name="chevron-down" size="14" class="section-chevron" />
                 <span>Чаты</span>
                 <span class="muted section-count">${chats.length}</span>
               </button>`

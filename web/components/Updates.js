@@ -24,6 +24,7 @@ export function Updates({ onError }) {
   const [info, setInfo] = useState(null);
   const [found, setFound] = useState(null);
   const [busy, setBusy] = useState("");
+  const [loadingVersions, setLoadingVersions] = useState(false);
   const [after, setAfter] = useState(null); // { kind: "update"|"rollback", restart, from, to, detached, gaveUp }
   const [versionsData, setVersionsData] = useState(null);
   const [versionsOpen, setVersionsOpen] = useState(false);
@@ -33,7 +34,7 @@ export function Updates({ onError }) {
   useEffect(() => { api.get("/updates").then(setInfo).catch(() => {}); return () => clearInterval(timer.current); }, []);
 
   const loadVersions = async () => {
-    setBusy("versions");
+    setLoadingVersions(true);
     try {
       const res = await api.get("/updates/versions");
       setVersionsData(res);
@@ -42,7 +43,7 @@ export function Updates({ onError }) {
     } catch (e) {
       onError(e.message);
     }
-    setBusy("");
+    setLoadingVersions(false);
   };
 
   const toggleVersions = (e) => {
@@ -149,9 +150,9 @@ export function Updates({ onError }) {
     </ul>`}
     ${found && found.reason && html`<p class="updates-reason"><strong>Обновить сейчас нельзя.</strong> ${found.reason}${found.how ? ` ${found.how}` : ""}</p>`}
     <details class="settings-details updates-rollback" data-slot="updates-rollback" open=${versionsOpen} onToggle=${toggleVersions}>
-      <summary><${Icon} name="history" size="14" /> Откат до версии</summary>
+      <summary>Откат до версии</summary>
       <div class="stack" style="margin-top: 8px;">
-        ${busy === "versions" && html`<p class="muted" role="status">Загружаю список версий…</p>`}
+        ${loadingVersions && html`<p class="muted" role="status">Загружаю список версий…</p>`}
         ${versionsData && !versionsData.git && html`<p class="hint">${versionsData.reason || "Выбор версии доступен только при установке через git."}</p>`}
         ${versionsData && versionsData.git && versionsData.versions.length > 0 && html`
           <label class="stack">Выберите версию
@@ -163,11 +164,11 @@ export function Updates({ onError }) {
           ${versionsData.detached && html`<p class="hint">Сейчас открыта отдельная версия (не ветка). Выберите самую свежую версию, чтобы вернуться на ветку.</p>`}
           <div class="row">
             <button type="button" class="danger" data-slot="rollback-btn"
-              disabled=${Boolean(busy) || !picked || picked.current} onClick=${rollback}>
+              disabled=${Boolean(busy) || loadingVersions || !picked || picked.current} onClick=${rollback}>
               ${busy === "rollback" && html`<span class="state-spinner" aria-hidden="true"><${Icon} name="loader-circle" size="14" /></span> `}
               ${busy === "rollback" ? "Откатываю…" : "Откатиться к выбранной версии"}
             </button>
-            <button type="button" disabled=${Boolean(busy)} onClick=${loadVersions}>Обновить список</button>
+            <button type="button" disabled=${Boolean(busy) || loadingVersions} onClick=${loadVersions}>Обновить список</button>
           </div>
           <p class="hint">Перед откатом создаётся резервная копия папки data. Код переключается безопасно без удаления истории.</p>
         `}

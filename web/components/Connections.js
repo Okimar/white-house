@@ -120,7 +120,7 @@ export function Connections({ onChanged, onError }) {
             onSaved=${reload} onRemoved=${removed} onError=${onError} />`}
         </li>`)}
     </ul>
-    ${!adding && html`<button type="button" onClick=${() => { setAdding(true); setOpenId(null); }}><${Icon} name="plus" /> Новое подключение</button>`}
+    ${!adding && connections.length > 0 && html`<button type="button" onClick=${() => { setAdding(true); setOpenId(null); }}><${Icon} name="plus" /> Новое подключение</button>`}
     ${adding && html`<${NewConnection} catalog=${catalog} onCreated=${created} onCancel=${() => setAdding(false)}
       onError=${onError} />`}
     <details class="conn-more">
