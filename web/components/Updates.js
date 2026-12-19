@@ -9,17 +9,47 @@ import { html, useState, useEffect, useRef } from "../vendor/preact-htm.mjs";
 import { api } from "../core/api.js";
 import { ask } from "./Dialogs.js";
 import { Icon } from "./Icon.js";
+import { Select } from "./Select.js";
 
 const WAIT_MS = 5 * 60 * 1000;
+
+function formatVersionLabel(v) {
+  const tags = v.tags?.length ? ` [${v.tags.join(", ")}]` : "";
+  const cur = v.current ? " · текущая" : "";
+  const subj = v.subject ? ` — ${v.subject}` : "";
+  return `${v.date} · ${v.commit}${tags}${subj}${cur}`;
+}
 
 export function Updates({ onError }) {
   const [info, setInfo] = useState(null);
   const [found, setFound] = useState(null);
   const [busy, setBusy] = useState("");
-  const [after, setAfter] = useState(null); // { restart, from, to, waited }
+  const [after, setAfter] = useState(null); // { kind: "update"|"rollback", restart, from, to, detached, gaveUp }
+  const [versionsData, setVersionsData] = useState(null);
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [selectedRef, setSelectedRef] = useState("");
   const timer = useRef(null);
 
   useEffect(() => { api.get("/updates").then(setInfo).catch(() => {}); return () => clearInterval(timer.current); }, []);
+
+  const loadVersions = async () => {
+    setBusy("versions");
+    try {
+      const res = await api.get("/updates/versions");
+      setVersionsData(res);
+      const fallback = res.versions?.find((v) => !v.current)?.hash || res.current || "";
+      setSelectedRef((prev) => (res.versions?.some((v) => v.hash === prev) ? prev : fallback));
+    } catch (e) {
+      onError(e.message);
+    }
+    setBusy("");
+  };
+
+  const toggleVersions = (e) => {
+    const open = e.currentTarget.open;
+    setVersionsOpen(open);
+    if (open && !versionsData) loadVersions();
+  };
 
   const check = async () => {
     setBusy("check");
@@ -27,7 +57,7 @@ export function Updates({ onError }) {
     setBusy("");
   };
 
-  const waitForReturn = (bootBefore, restart) => {
+  const waitForReturn = (bootBefore) => {
     const started = Date.now();
     clearInterval(timer.current);
     timer.current = setInterval(async () => {
@@ -52,8 +82,30 @@ export function Updates({ onError }) {
     try {
       const boot = (info && info.boot) || "";
       const done = await api.post("/updates/apply");
-      setAfter({ restart: done.restart, from: done.from, to: done.to });
-      waitForReturn(boot, done.restart);
+      setAfter({ kind: "update", restart: done.restart, from: done.from, to: done.to });
+      waitForReturn(boot);
+    } catch (e) {
+      onError(e.message);
+      setBusy("");
+    }
+  };
+
+  const rollback = async () => {
+    const picked = versionsData?.versions?.find((v) => v.hash === selectedRef);
+    if (!picked || picked.current) return;
+    const label = `${picked.commit}${picked.date ? ` от ${picked.date}` : ""}${picked.subject ? ` («${picked.subject}»)` : ""}`;
+    const ok = await ask(`Переключиться на версию ${label}?`, {
+      ok: "Откатиться",
+      danger: true,
+      hint: "Перед переключением будет автоматически создана резервная копия данных. Папка data не затрагивается. Вернуться к свежей версии можно здесь же.",
+    });
+    if (!ok) return;
+    setBusy("rollback");
+    try {
+      const boot = (info && info.boot) || "";
+      const done = await api.post("/updates/rollback", { ref: picked.hash });
+      setAfter({ kind: "rollback", restart: done.restart, from: done.from, to: done.to, detached: done.detached });
+      waitForReturn(boot);
     } catch (e) {
       onError(e.message);
       setBusy("");
@@ -61,9 +113,10 @@ export function Updates({ onError }) {
   };
 
   if (after) {
+    const isRollback = after.kind === "rollback";
     return html`<div data-slot="updates">
-      <h2>Обновление программы</h2>
-      <p>Обновлено: ${after.from.commit} → ${after.to.commit}${after.to.subject ? ` («${after.to.subject}»)` : ""}. Копия данных сделана.</p>
+      <h2>${isRollback ? "Откат версии" : "Обновление программы"}</h2>
+      <p>${isRollback ? "Переключено" : "Обновлено"}: ${after.from.commit} → ${after.to.commit}${after.to.subject ? ` («${after.to.subject}»)` : ""}. Копия данных сделана.</p>
       ${after.restart === "auto"
         ? html`<p>Программа перезапускается. Эта страница обновится сама, когда она вернётся.</p>`
         : html`<p><strong>Сама программа не перезапустится</strong>: она запущена не через start.sh или start.bat, поэтому остановилась.
@@ -74,6 +127,7 @@ export function Updates({ onError }) {
   }
 
   const current = found ? found.current : info;
+  const picked = versionsData?.versions?.find((v) => v.hash === selectedRef);
   return html`<div data-slot="updates">
     <h2>Обновление программы</h2>
     ${current && html`<p class="muted">Сейчас: версия ${current.version}${current.commit ? `, сборка ${current.commit}` : ""}${current.date ? ` от ${current.date}` : ""}${current.subject ? `, «${current.subject}»` : ""}.</p>`}
@@ -94,6 +148,31 @@ export function Updates({ onError }) {
       ${found.behind > found.changes.length && html`<li class="muted">…и ещё ${found.behind - found.changes.length}</li>`}
     </ul>`}
     ${found && found.reason && html`<p class="updates-reason"><strong>Обновить сейчас нельзя.</strong> ${found.reason}${found.how ? ` ${found.how}` : ""}</p>`}
-    ${info && !info.supervised && html`<p class="hint">Программа запущена не через start.sh или start.bat: после обновления она остановится, и её нужно будет запустить снова.</p>`}
+    <details class="settings-details updates-rollback" data-slot="updates-rollback" open=${versionsOpen} onToggle=${toggleVersions}>
+      <summary><${Icon} name="history" size="14" /> Откат до версии</summary>
+      <div class="stack" style="margin-top: 8px;">
+        ${busy === "versions" && html`<p class="muted" role="status">Загружаю список версий…</p>`}
+        ${versionsData && !versionsData.git && html`<p class="hint">${versionsData.reason || "Выбор версии доступен только при установке через git."}</p>`}
+        ${versionsData && versionsData.git && versionsData.versions.length > 0 && html`
+          <label class="stack">Выберите версию
+            <${Select} value=${selectedRef} aria-label="Версия для отката" data-slot="rollback-select"
+              onChange=${(e) => setSelectedRef(e.target.value)}>
+              ${versionsData.versions.map((v) => html`<option key=${v.hash} value=${v.hash}>${formatVersionLabel(v)}</option>`)}
+            </${Select}>
+          </label>
+          ${versionsData.detached && html`<p class="hint">Сейчас открыта отдельная версия (не ветка). Выберите самую свежую версию, чтобы вернуться на ветку.</p>`}
+          <div class="row">
+            <button type="button" class="danger" data-slot="rollback-btn"
+              disabled=${Boolean(busy) || !picked || picked.current} onClick=${rollback}>
+              ${busy === "rollback" && html`<span class="state-spinner" aria-hidden="true"><${Icon} name="loader-circle" size="14" /></span> `}
+              ${busy === "rollback" ? "Откатываю…" : "Откатиться к выбранной версии"}
+            </button>
+            <button type="button" disabled=${Boolean(busy)} onClick=${loadVersions}>Обновить список</button>
+          </div>
+          <p class="hint">Перед откатом создаётся резервная копия папки data. Код переключается безопасно без удаления истории.</p>
+        `}
+      </div>
+    </details>
+    ${info && !info.supervised && html`<p class="hint">Программа запущена не через start.sh или start.bat: после обновления или отката она остановится, и её нужно будет запустить снова.</p>`}
   </div>`;
 }

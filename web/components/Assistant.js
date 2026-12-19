@@ -8,10 +8,13 @@
 // «Что я о вас знаю». The saved position is clamped to the screen whenever it is applied.
 import { Select } from "./Select.js";
 import { Suggest } from "./Suggest.js";
-import { html, useState, useEffect, useRef } from "../vendor/preact-htm.mjs";
+import { html, useState, useEffect, useLayoutEffect, useRef } from "../vendor/preact-htm.mjs";
 import { api, followRun } from "../core/api.js";
 import { money } from "../core/spending.js";
 import { notify } from "../core/notify.js";
+import { copyText } from "../core/clipboard.js";
+import { renderMarkdown } from "../core/markdown.js";
+import { useDictation } from "../core/stt.js";
 import { Icon, IconButton } from "./Icon.js";
 import { ask, askText } from "./Dialogs.js";
 import { MenuButton, openMenu } from "./Menu.js";
@@ -502,11 +505,19 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
   const [library, setLibrary] = useState(false);
   const [undoingId, setUndoingId] = useState(null);
   const [stopping, setStopping] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
   const fileInput = useRef(null);
   const importInput = useRef(null);
+  const inputRef = useRef(null);
+  const inputMeasurer = useRef(null);
+  const stickBottom = useRef(true);
   const [, setScreen] = useState(0);
   const box = useRef(null);
   const bottom = useRef(null);
+  const { recording, transcribing, toggle: toggleDictation, stop: stopDictation } = useDictation({
+    onText: (clean) => setText((prev) => prev + (prev && !/[\s\n]$/.test(prev) ? " " : "") + clean),
+    onError,
+  });
 
   useEscape(() => {
     if (library) { setLibrary(false); return; }
@@ -557,13 +568,63 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
     const timer = setInterval(() => { loadOverview(); }, 4000);
     return () => clearInterval(timer);
   }, [anyRunning]);
-  useEffect(() => { store(CHAT_KEY, convId); setRunId(null); setData(null); loadChat(convId); }, [convId]);
   useEffect(() => {
-    if (box.current) {
-      const el = box.current.querySelector(".assistant-body");
-      if (el) el.scrollTop = el.scrollHeight;
-    }
+    store(CHAT_KEY, convId);
+    setRunId(null);
+    setData(null);
+    stickBottom.current = true;
+    loadChat(convId);
+  }, [convId]);
+  useEffect(() => {
+    if (!runId) { setElapsed(0); return undefined; }
+    const startedAt = Date.now();
+    setElapsed(0);
+    const timer = setInterval(() => setElapsed(Math.floor((Date.now() - startedAt) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [runId]);
+  useEffect(() => {
+    if (!stickBottom.current || !box.current) return;
+    const el = box.current.querySelector(".assistant-body");
+    if (el) el.scrollTop = el.scrollHeight;
   }, [data, thinking]);
+  const onBodyScroll = (e) => {
+    const el = e.currentTarget;
+    stickBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  };
+  // Auto-grow the assistant textarea without shifting height via "auto" reset.
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    if (!text) {
+      if (el.style.height) el.style.height = "";
+      return;
+    }
+    if (!inputMeasurer.current) {
+      const m = document.createElement("textarea");
+      m.setAttribute("aria-hidden", "true");
+      m.tabIndex = -1;
+      Object.assign(m.style, {
+        position: "absolute", left: "-9999px", top: "0", height: "auto",
+        visibility: "hidden", overflow: "hidden", pointerEvents: "none",
+      });
+      document.body.appendChild(m);
+      inputMeasurer.current = m;
+    }
+    const m = inputMeasurer.current;
+    const css = getComputedStyle(el);
+    for (const k of ["boxSizing", "fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "paddingTop",
+      "paddingBottom", "paddingLeft", "paddingRight", "borderTopWidth", "borderBottomWidth", "borderLeftWidth",
+      "borderRightWidth", "whiteSpace", "wordBreak", "overflowWrap", "tabSize"]) m.style[k] = css[k];
+    m.style.width = `${el.offsetWidth}px`;
+    m.rows = el.rows || 1;
+    m.value = text;
+    const borders = css.boxSizing === "border-box"
+      ? parseFloat(css.borderTopWidth) + parseFloat(css.borderBottomWidth) : 0;
+    const next = Math.min(m.scrollHeight + borders, 140);
+    const want = next > 0 ? `${next}px` : "";
+    if (el.style.height !== want) el.style.height = want;
+  }, [text, folded, wide, showSettings, listOpen]);
+  useEffect(() => () => inputMeasurer.current?.remove(), []);
   // Opened from the search at a message: scroll to it once its conversation is shown (it is marked for a moment).
   const foundBox = useRef(null);
   const scrolledTo = useRef(null);
@@ -581,7 +642,7 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
   useEffect(() => {
     if (!runId) return undefined;
     return followRun(runId, (event) => {
-      if (event.type === "thinking") setThinking(event);
+      if (event.type === "thinking") setThinking((prev) => ({ ...(prev || {}), ...event }));
       else if (event.type === "message") {
         setData((d) => d && ({ ...d, messages: [...d.messages.filter((m) => m.id !== event.message.id), event.message] }));
       } else if (event.type === "task") setData((d) => d && ({ ...d, task: event.task }));
@@ -676,6 +737,8 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
     if (runId && !working) { notify("Помощник ещё работает. Дождитесь конца или нажмите «Стоп»", "info"); return; }
     const id = convId || await newChat();
     if (!id) return;
+    stopDictation();
+    stickBottom.current = true;
     const sending = files;
     const body = { text: request, chat_id: chatId || null, attachments: sending.length ? sending : undefined };
     setText("");
@@ -688,9 +751,41 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
       await started(id, api.post(`/assistant/chats/${id}/send`, body));
     } catch (err) { setText(request); setFiles(sending); onError(err.message); }
   };
-  const sendAnswers = (answers) => started(convId, api.post(`/assistant/chats/${convId}/answers`, { answers, chat_id: chatId || null }))
-    .catch((e) => onError(e.message));
-  const go = () => started(convId, api.post(`/assistant/chats/${convId}/go`, { chat_id: chatId || null })).catch((e) => onError(e.message));
+  const resendPrompt = async (promptText) => {
+    const request = String(promptText || "").trim();
+    if (!request || runId || !convId) return;
+    stickBottom.current = true;
+    try {
+      await started(convId, api.post(`/assistant/chats/${convId}/send`, { text: request, chat_id: chatId || null }));
+    } catch (err) { onError(err.message); }
+  };
+  const loadToComposer = (promptText) => {
+    setText(String(promptText || ""));
+    setTimeout(() => {
+      const el = inputRef.current;
+      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    }, 20);
+  };
+  const copyMessage = async (value) => {
+    const ok = await copyText(String(value || ""));
+    notify(ok ? "Скопировано" : "Не удалось скопировать", ok ? "ok" : "error");
+  };
+  const onPaste = (e) => {
+    const pasted = [...(e.clipboardData?.files || [])];
+    if (pasted.some((f) => f.type.startsWith("image/"))) {
+      e.preventDefault();
+      attachFiles(pasted.filter((f) => f.type.startsWith("image/")));
+    }
+  };
+  const sendAnswers = (answers) => {
+    stickBottom.current = true;
+    return started(convId, api.post(`/assistant/chats/${convId}/answers`, { answers, chat_id: chatId || null }))
+      .catch((e) => onError(e.message));
+  };
+  const go = () => {
+    stickBottom.current = true;
+    return started(convId, api.post(`/assistant/chats/${convId}/go`, { chat_id: chatId || null })).catch((e) => onError(e.message));
+  };
   const drop = async () => {
     if (!await ask("Отменить задачу? План будет сброшен, но всё, что помощник уже успел сделать, останется на месте.", { ok: "Отменить задачу", cancel: "Продолжить работу", danger: true })) return;
     api.post(`/assistant/chats/${convId}/drop`).then(() => loadChat(convId)).catch((e) => onError(e.message));
@@ -786,13 +881,27 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
   // A stop, a failure, a limit or a restart: the server says the last run did not finish.
   const leftMidway = !runId && Boolean(data?.resumable);
   const midPlan = ["work", "questions"].includes(task.phase);
+  const lastReplyId = data ? [...data.messages].reverse().find((m) => m.role === "assistant" && m.text && !["progress", "step", "critic", "remembered", "skill"].includes(m.data?.kind))?.id : null;
+  const prevUserTextFor = (msgId) => {
+    const msgs = data?.messages || [];
+    const idx = msgs.findIndex((x) => x.id === msgId);
+    for (let i = idx - 1; i >= 0; i--) {
+      if (msgs[i].role === "user" && msgs[i].text) return msgs[i].text;
+    }
+    return "";
+  };
   const renderMessage = (m, key) => {
     const kind = m.data.kind;
     if (m.role === "user") {
       return html`<div key=${key} class=${"assistant-msg user" + (m.data.inbox ? " inbox" : "")} data-slot="assistant-user">
-        ${m.data.inbox && html`<small class="muted"><${Icon} name="plus" /> в план · </small>`}${m.text}
+        <div class="assistant-msg-content">${m.data.inbox && html`<small class="muted"><${Icon} name="plus" /> в план · </small>`}${m.text}</div>
         ${m.data.attachments?.length > 0 && html`<div class="assistant-files">${m.data.attachments.map((a, n) => html`
-          <span key=${n} class="assistant-file" title=${a.name}><${Icon} name="paperclip" /> ${a.name}${a.gone ? " (картинки нет)" : ""}</span>`)}</div>`}</div>`;
+          <span key=${n} class="assistant-file" title=${a.name}><${Icon} name="paperclip" /> ${a.name}${a.gone ? " (картинки нет)" : ""}</span>`)}</div>`}
+        ${m.text && html`<div class="assistant-msg-actions">
+          <button type="button" class="assistant-msg-act" title="Вставить в поле ввода" aria-label="Изменить и отправить снова"
+            onClick=${() => loadToComposer(m.text)}><${Icon} name="pencil" size="12" /> Изменить</button>
+        </div>`}
+      </div>`;
     }
     if (m.role === "tool") {
       return m.data.undone ? html`<div key=${key} class="assistant-note"><${Icon} name="undo-2" /> Вы отменили: ${m.data.undone.join("; ")}</div>` : null;
@@ -819,15 +928,27 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
         <span><${Icon} name="brain" /> ${m.text}</span>${kept && html`<button class="link" onClick=${() => forget(m.data.fact_id)}>Отменить</button>`}</div>`;
     }
     if (!m.text) return null;
+    const retryText = !runId && (m.data.error || m.id === lastReplyId) ? prevUserTextFor(m.id) : "";
     return html`<div key=${key} class=${"assistant-msg" + (m.data.error ? " error" : "") + (kind === "report" ? " report" : "")}
-      data-slot="assistant-reply">${m.text}${m.data.open_issues?.length > 0 && html`
-      <details><summary>Критик не принял (${m.data.open_issues.length})</summary>
-        <div class="assistant-detail">${issuesText(m.data.open_issues)}</div></details>`}</div>`;
+      data-slot="assistant-reply">
+      <div class="assistant-msg-content assistant-md">${m.data.error ? m.text : renderMarkdown(m.text)}</div>
+      ${m.data.open_issues?.length > 0 && html`
+        <details><summary>Критик не принял (${m.data.open_issues.length})</summary>
+          <div class="assistant-detail">${issuesText(m.data.open_issues)}</div></details>`}
+      <div class="assistant-msg-actions">
+        <button type="button" class="assistant-msg-act" data-slot="assistant-copy" title="Копировать текст" aria-label="Копировать ответ"
+          onClick=${() => copyMessage(m.text)}><${Icon} name="copy" size="12" /> Копировать</button>
+        ${retryText && html`<button type="button" class="assistant-msg-act" data-slot="assistant-retry" title="Повторить запрос" aria-label="Повторить запрос"
+          onClick=${() => resendPrompt(retryText)}><${Icon} name="refresh-cw" size="12" /> Повторить</button>`}
+      </div>
+    </div>`;
   };
   const thinkingText = () => {
-    if (!thinking) return "Помощник думает…";
-    if (thinking.phase === "work") return `Пункт ${thinking.item}… шаг ${thinking.step}`;
-    return PHASES[thinking.phase] || `Думает… шаг ${thinking.step || 1}`;
+    const suffix = elapsed > 0 ? ` · ${elapsed} с` : "";
+    if (!thinking) return `Помощник думает…${suffix}`;
+    if (thinking.label) return `${thinking.label}${suffix}`;
+    if (thinking.phase === "work") return `Пункт ${thinking.item}… шаг ${thinking.step}${suffix}`;
+    return `${PHASES[thinking.phase] || `Думает… шаг ${thinking.step || 1}`}${suffix}`;
   };
 
   const toggleWide = () => {
@@ -885,7 +1006,7 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
         onChange=${(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) importChat(f); }} />
       <input ref=${fileInput} type="file" multiple hidden
         onChange=${(e) => { const list = e.target.files; if (list.length) attachFiles(list); e.target.value = ""; }} />
-      <div class="assistant-body" data-slot="assistant-body" hidden=${subView}>
+      <div class="assistant-body" data-slot="assistant-body" hidden=${subView} onScroll=${onBodyScroll}>
         ${loadError && html`<${Pending} error=${loadError} onRetry=${() => loadChat(convId)} />`}
         ${isLoading && html`<div class="assistant-loading-box muted" role="status" aria-live="polite">
           <span class="assistant-pulse-dot" aria-hidden="true"></span> Загрузка беседы…
@@ -929,7 +1050,7 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
             <span class="muted">или напишите, что поменять</span>
           </div>
         </div>`}
-        ${runId && !data?.ask && html`<p class="muted assistant-thinking" role="status" aria-live="polite">${thinkingText()}</p>`}
+        ${runId && !data?.ask && html`<p class="muted assistant-thinking" data-slot="assistant-thinking" role="status" aria-live="polite">${thinkingText()}</p>`}
         <div ref=${bottom}></div>
       </div>
       ${library && html`<${LibraryPicker} taken=${files.map((f) => f.asset)} onPick=${attachPicture}
@@ -944,6 +1065,13 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
       </div>`}
       <form class="assistant-input" data-slot="assistant-input" hidden=${subView} onSubmit=${send}>
         <${IconButton} type="button" icon="paperclip" label="Приложить файл или картинку" disabled=${uploading} onClick=${attachMenu} />
+        <${IconButton} type="button" icon=${transcribing ? "loader-circle" : recording ? "mic-off" : "mic"}
+          class=${"assistant-mic" + (recording ? " recording" : "")} data-slot="assistant-mic"
+          aria-pressed=${recording}
+          label=${transcribing ? "Распознавание речи…" : recording ? "Остановить диктовку" : "Диктовка голосом"}
+          title=${transcribing ? "Распознавание речи…" : recording ? "Нажмите, чтобы остановить запись" : "Надиктовать просьбу голосом"}
+          disabled=${transcribing}
+          onClick=${toggleDictation} />
         ${(pluginUi?.assistantButtons || []).filter((b) => (typeof b.show === "function" ? b.show() : b.show !== false)).map((b, i) => {
           const icon = typeof b.icon === "function" ? b.icon() : b.icon;
           const title = typeof b.title === "function" ? b.title() : b.title;
@@ -953,9 +1081,10 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
             ${typeof icon === "string" && !/[\s\uD800-\uDFFF]/.test(icon) ? html`<${Icon} name=${icon} />` : icon}
           </button>`;
         })}
-        <textarea rows="2" value=${text} aria-label="Просьба помощнику" enterkeyhint="send"
+        <textarea ref=${inputRef} rows="2" value=${text} aria-label="Просьба помощнику" enterkeyhint="send"
           placeholder=${working ? "Дописать в план…" : liveQuestions ? "Или ответьте своими словами…" : "Что сделать?"}
           onInput=${(e) => setText(e.target.value)}
+          onPaste=${onPaste}
           onKeyDown=${(e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) send(e); }}></textarea>
         ${working && (text.trim() || files.length > 0) && html`<${IconButton} class="primary" type="submit" icon="send-horizontal" label="Добавить в план" />`}
         ${runId

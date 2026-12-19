@@ -281,3 +281,95 @@ async def test_a_mode_only_difference_does_not_block_but_a_content_edit_does(cli
     commit(origin, "a.txt", "1", "more")
     (install / "start.sh").write_text("echo mine\n", encoding="utf-8")
     assert (await post(client, "check")).json()["code"] == "dirty"
+
+
+async def test_versions_lists_commits_and_marks_current(client, repos):
+    origin, install, _ = repos
+    git(install, "tag", "v1.0")
+    res = await client.get("/api/updates/versions")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["git"] is True and body["detached"] is False and body["branch"] == "main"
+    assert [v["subject"] for v in body["versions"]] == ["second", "first"]
+    assert body["versions"][0]["current"] is True and "v1.0" in body["versions"][0]["tags"]
+    assert body["versions"][1]["current"] is False
+
+
+async def test_rollback_detaches_to_older_commit_and_reattaches_on_return(client, ctx, repos):
+    _, install, calls = repos
+    first_sha = git(install, "rev-parse", "HEAD~1")
+    second_sha = git(install, "rev-parse", "HEAD")
+    before_copies = len(ctx.backups.list())
+
+    res = await client.post("/api/updates/rollback", json={"ref": first_sha})
+    assert res.status_code == 200, res.text
+    done = res.json()
+    assert done["rolled_back"] is True and done["detached"] is True
+    assert done["from"]["commit"] == second_sha[:7] and done["to"]["commit"] == first_sha[:7]
+    assert len(ctx.backups.list()) == before_copies + 1 and done["copy"]
+    assert not (install / "app.txt").exists()
+    assert calls["pip"] == 0
+
+    listed = (await client.get("/api/updates/versions")).json()
+    assert listed["detached"] is True
+    assert {v["hash"]: v["current"] for v in listed["versions"]}[first_sha] is True
+    assert second_sha in {v["hash"] for v in listed["versions"]}
+
+    back = await client.post("/api/updates/rollback", json={"ref": second_sha})
+    assert back.status_code == 200, back.text
+    back_body = back.json()
+    assert back_body["detached"] is False and back_body["branch"] == "main"
+    assert (install / "app.txt").read_text(encoding="utf-8") == "v1"
+
+
+async def test_rollback_rejects_bad_ref_same_version_dirty_and_broken_import(client, ctx, repos, monkeypatch):
+    _, install, _ = repos
+    head = git(install, "rev-parse", "HEAD")
+    older = git(install, "rev-parse", "HEAD~1")
+
+    for bad in ("main", "--help", "HEAD~1", "not-a-hash", "123"):
+        r = await client.post("/api/updates/rollback", json={"ref": bad})
+        assert r.status_code == 409 and r.json()["error"]["code"] == "bad_ref"
+
+    assert (await client.post("/api/updates/rollback", json={"ref": head})).json()["error"]["code"] == "same_version"
+    assert (await client.post("/api/updates/rollback", json={"ref": "deadbeef012345"})).json()["error"]["code"] == "not_found"
+
+    (install / "app.txt").write_text("dirty", encoding="utf-8")
+    dirty = await client.post("/api/updates/rollback", json={"ref": older})
+    assert dirty.status_code == 409 and dirty.json()["error"]["code"] == "dirty"
+    (install / "app.txt").write_text("v1", encoding="utf-8")
+
+    monkeypatch.setattr(updates, "_imports", lambda root: False)
+    failed = await client.post("/api/updates/rollback", json={"ref": older})
+    assert failed.status_code == 409 and failed.json()["error"]["code"] == "rollback_failed"
+    assert git(install, "rev-parse", "HEAD") == head
+    assert (install / "app.txt").read_text(encoding="utf-8") == "v1"
+
+
+async def test_rollback_remote_and_assistant_blocked(make_client):
+    http = make_client(client=REMOTE_CLIENT)
+    assert (await http.get("/api/updates/versions")).status_code == 403
+    assert (await http.post("/api/updates/rollback", json={"ref": "abcdef1"})).status_code == 403
+
+    from tavern.errors import TavernError
+    from tavern.services import assistant_app
+
+    with pytest.raises(TavernError):
+        assistant_app._check("GET", "/updates/versions", {})
+    with pytest.raises(TavernError):
+        assistant_app._check("POST", "/updates/rollback", {"ref": "abcdef1"})
+
+
+async def test_assistant_engine_emits_live_tool_label(ctx):
+    from tavern.services import assistant_engine, assistant_tools
+
+    events: list[dict] = []
+
+    class DummyRun:
+        def emit(self, kind: str, **kw):
+            events.append({"type": kind, **kw})
+
+    conv = ctx.assistant_repo.create_chat()["id"]
+    env = assistant_tools.Env(ctx, None)
+    await assistant_engine.act(ctx, env, conv, DummyRun(), {"tool": "list_chats", "args": {}})
+    assert any(e["type"] == "thinking" and e.get("tool") == "list_chats" and e.get("label") for e in events)

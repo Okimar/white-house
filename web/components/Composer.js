@@ -10,7 +10,7 @@
 // that mark's options (MarkMenu) above the word, inside the part of the page the keyboard leaves visible.
 import { html, useState, useRef, useEffect, useLayoutEffect } from "../vendor/preact-htm.mjs";
 import { api } from "../core/api.js";
-import { notify } from "../core/notify.js";
+import { useDictation } from "../core/stt.js";
 import { usePluginUi, setComposerBridge, resolve, pluginSummary } from "../core/plugins.js";
 import { applyEdits, markAt, segments, spellingHint } from "../core/textMarks.js";
 import { holdTouch, placeList, visibleArea } from "../core/popup.js";
@@ -83,12 +83,10 @@ export function Composer({ running, disabled, onSend, onStop, onError, rows = 2,
   const [text, setText] = useState("");
   const [images, setImages] = useState([]); // picture names in the library
   const [uploading, setUploading] = useState(false);
-  const [sttSettings, setSttSettings] = useState({ provider: "off", language: "" });
-  const [recording, setRecording] = useState(false);
-  const [transcribing, setTranscribing] = useState(false);
-  const recorderRef = useRef(null); // MediaRecorder or SpeechRecognition
-  const streamRef = useRef(null);   // MediaStream for cleanup
-  const chunksRef = useRef([]);
+  const { recording, transcribing, toggle: toggleDictation, stop: stopDictation } = useDictation({
+    onText: (clean) => setText((prev) => prev + (prev && !/[\s\n]$/.test(prev) ? " " : "") + clean),
+    onError,
+  });
   const box = useRef(null);
   const picker = useRef(null);
   const textRef = useRef("");
@@ -169,115 +167,6 @@ export function Composer({ running, disabled, onSend, onStop, onError, rows = 2,
     return () => setComposerBridge(null);
   }, []);
 
-  // Load STT config (provider: off | browser | openai) and clean up any active mic on unmount.
-  useEffect(() => {
-    api.get("/stt/settings").then(setSttSettings).catch(() => {});
-    return () => {
-      try { recorderRef.current?.stop?.(); } catch {}
-      if (streamRef.current) {
-        for (const tr of streamRef.current.getTracks()) tr.stop();
-        streamRef.current = null;
-      }
-    };
-  }, []);
-
-  const insertDictation = (spoken) => {
-    const clean = String(spoken || "").trim();
-    if (!clean) return;
-    setText((prev) => {
-      const sep = prev && !/[\s\n]$/.test(prev) ? " " : "";
-      return prev + sep + clean;
-    });
-  };
-
-  const stopTracks = () => {
-    if (streamRef.current) {
-      for (const tr of streamRef.current.getTracks()) tr.stop();
-      streamRef.current = null;
-    }
-  };
-
-  const toggleDictation = async () => {
-    if (transcribing) return;
-    if (recording) {
-      try { recorderRef.current?.stop?.(); } catch {}
-      setRecording(false);
-      return;
-    }
-    let cfg = sttSettings;
-    try { cfg = await api.get("/stt/settings"); setSttSettings(cfg); } catch {}
-    if (!cfg || cfg.provider === "off") {
-      notify("Настройте голосовой ввод в Настройках → Подключения → Распознавание речи", "info");
-      return;
-    }
-    if (cfg.provider === "browser") {
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SR) {
-        if (onError) onError("Ваш браузер не поддерживает Web Speech API. Выберите сервис STT в Настройках → Подключения.");
-        return;
-      }
-      const rec = new SR();
-      rec.lang = cfg.language || navigator.language || "ru-RU";
-      rec.continuous = true;
-      rec.interimResults = false;
-      rec.onresult = (e) => {
-        let finalChunk = "";
-        for (let i = e.resultIndex; i < e.results.length; i++) {
-          if (e.results[i].isFinal) finalChunk += e.results[i][0].transcript;
-        }
-        if (finalChunk.trim()) insertDictation(finalChunk);
-      };
-      rec.onerror = (e) => {
-        setRecording(false);
-        if (e.error !== "aborted" && onError) onError(`Ошибка диктовки: ${e.error}`);
-      };
-      rec.onend = () => { setRecording(false); recorderRef.current = null; };
-      recorderRef.current = rec;
-      setRecording(true);
-      try { rec.start(); } catch (err) { setRecording(false); if (onError) onError(err.message); }
-      return;
-    }
-    // OpenAI-compatible STT backend proxy
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      if (onError) onError("Запись с микрофона недоступна в этом браузере (требуется HTTPS или localhost).");
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
-      chunksRef.current = [];
-      const rec = new MediaRecorder(stream);
-      rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data); };
-      rec.onstop = async () => {
-        setRecording(false);
-        recorderRef.current = null;
-        const mime = rec.mimeType || "audio/webm";
-        const ext = mime.includes("ogg") ? "ogg" : mime.includes("mp4") ? "m4a" : mime.includes("wav") ? "wav" : "webm";
-        const blob = new Blob(chunksRef.current, { type: mime });
-        chunksRef.current = [];
-        stopTracks();
-        if (!blob.size) return;
-        setTranscribing(true);
-        try {
-          const langQ = cfg.language ? `&language=${encodeURIComponent(cfg.language)}` : "";
-          const res = await api.postBinary(`/stt/transcribe?name=recording.${ext}${langQ}`, blob, mime);
-          if (res.text) insertDictation(res.text);
-          else notify("Речь не распознана", "info");
-        } catch (err) {
-          if (onError) onError(err.message);
-        } finally {
-          setTranscribing(false);
-        }
-      };
-      recorderRef.current = rec;
-      setRecording(true);
-      rec.start();
-    } catch (err) {
-      stopTracks();
-      setRecording(false);
-      if (onError) onError(`Нет доступа к микрофону: ${err.message || err}`);
-    }
-  };
   useEffect(() => {
     if (wantCaret.current !== null && box.current) {
       const at = Math.min(wantCaret.current, text.length);
@@ -330,7 +219,7 @@ export function Composer({ running, disabled, onSend, onStop, onError, rows = 2,
   const submit = async () => {
     const value = textRef.current.trim();
     if ((!value && !images.length) || running || disabled || uploading || busySendRef.current) return;
-    if (recording) { try { recorderRef.current?.stop?.(); } catch {} setRecording(false); }
+    stopDictation();
     const helpers = plugins.composerHelpers.filter((h) => typeof h.beforeSend === "function");
     if (helpers.length && value) {
       busySendRef.current = true;

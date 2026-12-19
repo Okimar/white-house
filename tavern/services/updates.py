@@ -80,6 +80,8 @@ def request_exit() -> bool:
 # --- git ---------------------------------------------------------------------------------------
 
 _URL_AUTH = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
+_COMMIT_HASH = re.compile(r"^[0-9a-f]{7,40}$")
+MAX_VERSIONS = 40
 
 
 def scrub(text: str) -> str:
@@ -281,5 +283,143 @@ def apply(ctx: AppContext, root: Path | None = None) -> dict[str, Any]:
         log.info("Updated %s -> %s", old[:8], new[:8])
         return {"updated": True, "from": _info(git, old), "to": _info(git, new), "copy": (copy or {}).get("name", ""),
                 "changes": found["changes"], "restart": "auto" if supervised() else "manual"}
+    finally:
+        _lock.release()
+
+
+# --- rollback to an earlier version ------------------------------------------------------------
+
+
+def _parse_tags(decorations: str) -> list[str]:
+    tags: list[str] = []
+    for part in decorations.split(","):
+        item = part.strip()
+        if item.startswith("tag: "):
+            tags.append(item[5:].strip())
+    return tags
+
+
+def versions(root: Path | None = None, limit: int = MAX_VERSIONS) -> dict[str, Any]:
+    """List recent git commits/tags so the owner can choose a version to roll back to (or return to)."""
+    root = root or REPO_ROOT
+    empty: dict[str, Any] = {"git": False, "current": "", "branch": "", "detached": False,
+                             "versions": [], "reason": ""}
+    if not _is_git_install(root):
+        return empty | {"reason": "Это не установка через git, поэтому выбрать прошлую версию нельзя."}
+    git = _Git(root)
+    if git.exe is None:
+        return empty | {"reason": "На этом устройстве не найдена программа git."}
+    try:
+        head = git.out("rev-parse", "HEAD")
+        if not head:
+            return empty | {"reason": "Не удалось прочитать текущую версию репозитория."}
+        branch = git.out("rev-parse", "--abbrev-ref", "HEAD")
+        detached = not branch or branch == "HEAD"
+        cap = max(1, min(int(limit), 100))
+        raw = git.out("log", f"-n{cap}", "--branches", "--tags", "--remotes", "HEAD",
+                      "--decorate=short", "--format=%H%x09%h%x09%cs%x09%s%x09%D")
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for line in raw.splitlines():
+            parts = line.split("\t", 4)
+            if len(parts) < 4:
+                continue
+            full, short, date, subject = parts[0], parts[1], parts[2], parts[3]
+            if not full or full in seen:
+                continue
+            seen.add(full)
+            tags = _parse_tags(parts[4]) if len(parts) > 4 else []
+            items.append({
+                "hash": full,
+                "commit": short,
+                "date": date,
+                "subject": subject,
+                "tags": tags,
+                "current": full == head,
+            })
+        return {"git": True, "current": head, "branch": "" if detached else branch,
+                "detached": detached, "versions": items, "reason": ""}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return empty | {"reason": f"Не удалось получить список версий: {scrub(str(exc))}"}
+
+
+def _local_branch_at(git: _Git, target: str) -> str:
+    """If a local branch points exactly to `target`, return its name so checkout re-attaches cleanly."""
+    raw = git.out("for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads")
+    matches = []
+    for line in raw.splitlines():
+        sha, _, name = line.partition(" ")
+        if sha == target and name:
+            matches.append(name)
+    for preferred in ("main", "master"):
+        if preferred in matches:
+            return preferred
+    return matches[0] if matches else ""
+
+
+def rollback(ctx: AppContext, ref: str, root: Path | None = None) -> dict[str, Any]:
+    """Switch the installation to a chosen git commit hash after backing up data/. Never touches data/."""
+    root = root or REPO_ROOT
+    wanted = str(ref or "").strip().lower()
+    if not _COMMIT_HASH.fullmatch(wanted):
+        raise Conflict("Указан некорректный идентификатор версии.", code="bad_ref")
+    if not _lock.acquire(blocking=False):
+        raise Conflict("Обновление или откат уже идёт.", code="busy")
+    try:
+        if not _is_git_install(root):
+            raise Conflict("Это не установка через git, поэтому откатить версию нельзя.", code="not_git")
+        git = _Git(root)
+        if git.exe is None:
+            raise Conflict("На этом устройстве не найдена программа git.", code="no_git")
+        blocked = _blocker(ctx, git)
+        if blocked:
+            raise Conflict(blocked[1], code=blocked[0])
+        old = git.out("rev-parse", "HEAD")
+        old_branch = git.out("rev-parse", "--abbrev-ref", "HEAD")
+        prev_ref = old_branch if old_branch and old_branch != "HEAD" else old
+        verified = git.run("cat-file", "-e", f"{wanted}^{{commit}}")
+        if verified.returncode != 0:
+            raise Conflict("Выбранная версия не найдена в истории git.", code="not_found")
+        target = git.out("rev-parse", f"{wanted}^{{commit}}")
+        if not target:
+            raise Conflict("Выбранная версия не найдена в истории git.", code="not_found")
+        if target == old:
+            raise Conflict("Эта версия уже установлена.", code="same_version")
+        try:
+            copy = ctx.backups.create("risky", f"перед откатом на {target[:7]}", force=True)
+        except Exception as exc:  # noqa: BLE001 - no copy, no rollback
+            log.warning("Rollback: no copy made: %s", exc)
+            raise Conflict("Не удалось сделать копию данных перед откатом, поэтому ничего не изменено. "
+                           "Проверьте место на диске.", code="no_copy") from exc
+        attach_branch = _local_branch_at(git, target)
+        if attach_branch:
+            switched = git.run("checkout", "--quiet", attach_branch, timeout=60)
+            detached = False
+        else:
+            switched = git.run("checkout", "--detach", "--quiet", target, timeout=60)
+            detached = True
+        if switched.returncode != 0:
+            log.warning("Rollback: checkout failed: %s", scrub(switched.stderr).strip()[-500:])
+            raise Conflict("Git не смог переключиться на выбранную версию, ничего не изменено.",
+                           code="checkout_failed")
+        for name in ("start.sh", "install.sh"):
+            try:
+                (root / name).chmod(0o755)
+            except OSError:
+                pass
+        try:
+            changed = git.out("diff", "--name-only", old, target, "--", "requirements.txt")
+            if changed:
+                _install_requirements(root)
+            if not _imports(root):
+                raise RuntimeError("Выбранная версия не запускается")
+        except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+            git.run("checkout", "--quiet", prev_ref, timeout=60)
+            raise Conflict(f"{exc}. Программа возвращена к прежней версии, ваши данные не тронуты.",
+                           code="rollback_failed") from exc
+        log.info("Rolled back %s -> %s (detached=%s)", old[:8], target[:8], detached)
+        return {"rolled_back": True, "from": _info(git, old), "to": _info(git, target),
+                "copy": (copy or {}).get("name", ""), "detached": detached, "branch": attach_branch,
+                "restart": "auto" if supervised() else "manual"}
     finally:
         _lock.release()

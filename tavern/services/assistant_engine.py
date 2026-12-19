@@ -102,6 +102,39 @@ PROGRESS = {
         f" (часть {a['page']})" if isinstance(a.get("page"), int) and a["page"] > 1 else ""),
     "install_skill": lambda a: f"Скачиваю инструкцию: {str(a.get('url', ''))[:160]}",
 }
+TOOL_LABELS = {
+    "web_search": "Ищу в интернете…",
+    "read_page": "Читаю страницу…",
+    "install_skill": "Скачиваю инструкцию…",
+    "read_chat": "Читаю чат…",
+    "list_chats": "Смотрю список чатов…",
+    "search_messages": "Ищу сообщения…",
+    "open_chat": "Открываю чат…",
+    "ui_state": "Проверяю экран…",
+    "ui_action": "Работаю с интерфейсом…",
+    "show": "Открываю раздел…",
+    "list_characters": "Смотрю персонажей…",
+    "read_character": "Читаю персонажа…",
+    "create_character": "Создаю персонажа…",
+    "update_character": "Обновляю персонажа…",
+    "list_bubbles": "Смотрю пузыри…",
+    "read_bubble": "Читаю пузырь…",
+    "write_bubble": "Меняю пузырь…",
+    "list_lorebooks": "Смотрю лорбуки…",
+    "list_links": "Проверяю связи…",
+    "try_phrase": "Проверяю срабатывание…",
+    "app_routes": "Изучаю доступные действия…",
+    "app_call": "Выполняю запрос в приложении…",
+    "list_themes": "Смотрю темы…",
+    "read_theme_file": "Читаю файл темы…",
+    "make_theme": "Создаю тему…",
+    "write_theme_file": "Меняю файл темы…",
+    "set_theme": "Включаю тему…",
+    "check_theme_script": "Проверяю скрипт темы…",
+    "list_skills": "Смотрю инструкции…",
+    "read_skill": "Читаю инструкцию…",
+    "screenshot": "Снимаю снимок экрана…",
+}
 
 # Technical matters: the owner must not have to think about them. A question that touches one is dropped.
 TECH_RE = re.compile(
@@ -852,6 +885,8 @@ async def act(ctx: AppContext, env: tools.Env, conversation_id: str, run: Run, i
                                   'put them in "args"')
         if name in PROGRESS and assistant.get_settings(ctx)["web"]:
             _progress(ctx, run, conversation_id, PROGRESS[name](args))
+        label = TOOL_LABELS.get(name, "Выполняю действие…")
+        run.emit("thinking", label=label, tool=name)
         env.ask = _midway_ask(ctx, run, conversation_id, tool.name, args)
         question = tool.confirm(env, args) if tool.confirm is not None else ""
         if question and assistant.get_settings(ctx)["auto"]:
