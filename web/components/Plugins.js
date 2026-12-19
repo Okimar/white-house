@@ -427,16 +427,16 @@ export function Plugins({ settings, onSettingsChanged, onError }) {
     <p class="muted">Дополнения добавляют в White House новое: команды, кнопки, свои способы писать ответы.
       Новое дополнение появляется выключенным. Положить его можно и вручную, в папку дополнений рядом с вашими данными.</p>
     ${data.server_off && html`<p class="warn">White House запущен без дополнений: они не работают.</p>`}
-    <div class="row">
-      <button disabled=${installing} onClick=${() => picker.current && picker.current.click()}>Установить из файла</button>
-      <input ref=${picker} type="file" hidden
-        onChange=${(e) => { if (e.target.files[0]) fromFile(e.target.files[0]); e.target.value = ""; }} />
-      <form class="row grow" onSubmit=${fromUrl}>
+    <div class="plugin-install">
+      <form class="plugin-install-form" onSubmit=${fromUrl}>
         <label class="stack">Ссылка на GitHub
           <input value=${url} placeholder="https://github.com/автор/дополнение"
             onInput=${(e) => setUrl(e.target.value)} /></label>
-        <button type="submit" disabled=${installing || !url.trim()}>${installing ? "Устанавливаю…" : "Установить по ссылке"}</button>
+        <button type="submit" disabled=${installing || !url.trim()}>${installing ? "Устанавливаю…" : "Установить"}</button>
       </form>
+      <button type="button" disabled=${installing} onClick=${() => picker.current && picker.current.click()}>Из файла</button>
+      <input ref=${picker} type="file" hidden
+        onChange=${(e) => { if (e.target.files[0]) fromFile(e.target.files[0]); e.target.value = ""; }} />
     </div>
     ${data.plugins.length >= 3 && html`
       <div class="settings-filter-bar" role="search">

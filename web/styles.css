@@ -575,7 +575,7 @@ button.link:hover:not(:disabled) { text-decoration: underline; }
 .preset-block .block-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .preset-block .block-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); }
 .preset-block .block-edit .row { flex-wrap: wrap; gap: 8px; }
-.preset-block .item { border: 0; background: transparent; flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; text-align: left; overflow: hidden; padding: 4px 6px; border-radius: var(--radius-xs); cursor: pointer; }
+.preset-block .item { border: 0; background: transparent; flex: 1 1 auto; min-width: 0; display: flex; align-items: center; justify-content: flex-start; gap: 6px; text-align: left; overflow: hidden; padding: 4px 6px; border-radius: var(--radius-xs); cursor: pointer; }
 .preset-block .item:hover { background: var(--raised); }
 .preset-block .actions { display: flex; align-items: center; gap: 2px; flex: none; }
 .block-edit { padding: 10px 0 4px 28px; border-top: 1px dashed var(--line); margin-top: 6px; }
@@ -1166,6 +1166,11 @@ input.num { width: 4.5em; }
 .setting-row textarea { width: min(100%, 420px); }
 .plugin-list { display: flex; flex-direction: column; gap: 8px; }
 .list li.plugin-card { display: block; border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 12px; }
+.plugin-install { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
+.plugin-install-form { display: flex; flex: 1 1 280px; gap: 8px; align-items: flex-end; min-width: 0; }
+.plugin-install-form .stack { flex: 1 1 auto; min-width: 0; }
+.plugin-install-form input { width: 100%; box-sizing: border-box; min-width: 0; }
+.plugin-install button { flex: none; white-space: nowrap; }
 .plugin-card[data-enabled="true"] { border-color: var(--accent); }
 .plugin-card .row { flex-wrap: wrap; gap: 8px; }
 .plugin-switch { display: flex; align-items: center; gap: 8px; min-height: 32px; }
@@ -1697,10 +1702,11 @@ div.assistant-line { display: flex; gap: 6px; align-items: center; }
 /* Numbers of replies on the margin, like line numbers in a manuscript, where there is room. */
 @media (min-width: 1100px) {
   .msg-num { position: absolute; left: -36px; top: 16px; width: 32px; text-align: right; }
+  .main[data-density="compact"] .msg-num { position: static; width: auto; text-align: left; }
 }
 
 /* Settings: one size for every tab, so the tabs do not jump under the pointer */
-.settings-dialog { width: min(900px, 100%); height: min(760px, 100%); display: flex; flex-direction: column; overflow: hidden; }
+.settings-dialog { width: min(1020px, 100%); height: min(760px, 100%); display: flex; flex-direction: column; overflow: hidden; }
 .settings-body { flex: 1; min-height: 0; overflow-y: auto; }
 .settings-body > :first-child { margin-top: 8px; }
 
@@ -1892,7 +1898,8 @@ div.assistant-line { display: flex; gap: 6px; align-items: center; }
   border-bottom: 1px solid var(--line);
 }
 @media (min-width: 760px) {
-  .settings-tabs { flex-wrap: wrap; overflow-x: visible; scroll-snap-type: none; }
+  .settings-tabs { flex-wrap: wrap; overflow-x: visible; gap: 3px; }
+  .settings-tabs button { padding: 5px 10px; font-size: var(--text-xs); }
 }
 .settings-tabs::-webkit-scrollbar { display: none; }
 .settings-tabs button {
