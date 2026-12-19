@@ -482,13 +482,15 @@ function useListDrag(rootRef, enabled, stateRef, onDrop) {
 export function GroupedItems({ kind, items, idOf, labelOf, subOf = null, activeId = null, renderRow, onPress, onError }) {
   const g = useGroups(kind, onError);
   const [view, setView] = useState(() => (read(`tavern.groupView.${kind}`, "list") === "bubbles" ? "bubbles" : "list"));
-  const [closed, setClosed] = useState(() => {
-    try { return new Set(JSON.parse(read(`tavern.groupClosed.${kind}`, "[]"))); } catch (e) { return new Set(); }
+  const [savedClosed, setSavedClosed] = useState(() => {
+    const raw = read(`tavern.groupClosed.${kind}`, null);
+    if (raw === null) return null; // no preference saved yet: default groups to collapsed
+    try { return new Set(JSON.parse(raw)); } catch (e) { return null; }
   });
   const [moving, setMoving] = useState(null); // the item whose «В группу…» is open
   const [big, setBig] = useState(false);
   useEffect(() => write(`tavern.groupView.${kind}`, view), [view]);
-  const keepClosed = (next) => { setClosed(next); write(`tavern.groupClosed.${kind}`, JSON.stringify([...next])); };
+  const keepClosed = (next) => { setSavedClosed(next); write(`tavern.groupClosed.${kind}`, JSON.stringify([...next])); };
 
   // Items by group; a group an item names but that is gone counts as «Без группы».
   const sections = useMemo(() => {
@@ -540,7 +542,9 @@ export function GroupedItems({ kind, items, idOf, labelOf, subOf = null, activeI
   useListDrag(rootRef, view === "list" && grouped, listState, dropInto);
 
   if (items.length === 0 && !grouped) return null;
-  const toggleAll = () => keepClosed(closed.size ? new Set() : new Set(g.groups.map((x) => x.id).concat(NONE)));
+  const allGroupIds = useMemo(() => new Set(g.groups.map((x) => x.id).concat(NONE)), [g.groups]);
+  const closed = savedClosed ?? allGroupIds;
+  const toggleAll = () => keepClosed(closed.size ? new Set() : new Set(allGroupIds));
   const mapProps = { sections: shown, idOf, labelOf, subOf, activeId,
     onPress: (item, el) => onPress(item, el, tools(item)),
     onGroupMenu: (id, el) => openMenu(el, groupMenu(id)),

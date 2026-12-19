@@ -92,3 +92,22 @@ def test_top_menu_dropdowns_stay_enabled_when_side_drawer_was_folded():
     assert "--menubar-h: 53px;" in css
     assert "top: calc(var(--menubar-h) + 4px);" in css
     assert 'data-slot="menubar-home"' not in main
+    # Unified single-row top bar: menubar sits inside .topbar (not stacked above it)
+    assert '<nav class="topbar-menu only-wide" data-slot="menubar"' in main
+    assert '<nav class="menubar only-wide"' not in main
+
+
+def test_side_menu_and_groups_collapse_by_default():
+    sidebar = read("components/Sidebar.js")
+    groups = read("components/Groups.js")
+    lorebooks = read("components/Lorebooks.js")
+    assert "DEFAULT_SIDE_OPEN = { chats: false, characters: false, lorebooks: false }" in sidebar
+    assert 'class="section-toggle"' in sidebar
+    assert 'class="section-toggle"' in lorebooks
+    assert "const closed = savedClosed ?? allGroupIds;" in groups
+
+
+def test_thinking_stays_folded_while_streaming_when_setting_is_folded():
+    msg = read("components/Message.js")
+    assert 'open=${thinkingDisplay === "open"}' in msg
+    assert 'open=${thinkingDisplay === "open" || !text}' not in msg

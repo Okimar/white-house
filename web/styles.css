@@ -2091,6 +2091,35 @@ a.button.icon-btn:hover { color: var(--fg); }
    sheets (above). Everything here is wide screens only, so a phone keeps its layout as it was. */
 :where(:root) { --menubar-h: 44px; }
 @media (pointer: coarse) { :where(:root) { --menubar-h: 53px; } }
+.topbar-menu, .topbar-menu-right { display: flex; align-items: center; gap: 2px; flex: none; touch-action: manipulation; }
+.topbar-menu { padding-right: 4px; margin-right: 2px; border-right: 1px solid var(--line); }
+.topbar-menu .fold-menu .icon { transform: rotate(180deg); }
+.topbar[data-home="true"] .topbar-menu { border-right: 0; padding-right: 0; margin-right: 0; }
+.topbar-menu-right { padding-left: 4px; margin-left: 2px; border-left: 1px solid var(--line); }
+.topbar[data-home="true"] .topbar-menu-right { border-left: 0; padding-left: 0; margin-left: 0; }
+.topbar-menu-right .has-mark { position: relative; color: var(--accent); }
+.topbar-menu-right .has-mark::after { content: ""; position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.section-toggle {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto;
+  min-height: 36px; padding: 4px 6px; margin-left: -6px; border: 0; border-radius: var(--radius-sm);
+  background: transparent; color: var(--fg); font-size: var(--text-xs); font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.04em; text-align: left; cursor: pointer;
+  transition: background-color 120ms var(--ease-out);
+}
+.section-toggle:hover { background: var(--raised); }
+.section-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.section-chevron { flex: none; color: var(--muted); transition: transform 140ms var(--ease-out); }
+.section-toggle[aria-expanded="false"] .section-chevron { transform: rotate(-90deg); }
+.section-count { font-size: var(--text-xs); font-weight: 500; font-variant-numeric: tabular-nums; flex: none; }
+.side-section.is-folded, .lorebook-shelf.is-folded { margin-bottom: 4px; }
+.side-section .section-head { gap: 8px; flex-wrap: nowrap; min-width: 0; }
+.side-section .section-head > .new-btn, .side-section .section-head > button:not(.section-toggle) { flex: none; white-space: nowrap; }
+.app[data-menu="top"] .topbar { min-height: var(--menubar-h); }
+@media (min-width: 721px) {
+  .app[data-menu="top"] .topbar { padding-top: max(4px, env(safe-area-inset-top)); padding-bottom: 4px; gap: 6px; }
+  .app[data-menu="top"] .topbar[data-home="true"][data-folded="false"][data-assistant-busy="false"] { display: flex; }
+}
+.app[data-menu="top"] .sidebar { top: calc(var(--menubar-h) + 4px); }
 .menubar { display: flex; align-items: center; gap: 4px; min-height: var(--menubar-h); padding: 4px 8px; box-sizing: border-box;
   border-bottom: 1px solid var(--line); background: var(--topbar-bg); touch-action: manipulation; }
 .menubar .brand-home { flex: none; }

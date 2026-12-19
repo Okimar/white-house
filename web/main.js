@@ -530,7 +530,10 @@ function App() {
       if (action === "open_sheet") {
         const sec = payload.section || null;
         if (sec && !["chats", "characters", "lorebooks"].includes(sec)) throw new Error("section: chats | characters | lorebooks | null");
-        if (menuMode === "side" && sec) setMenuFolded(false);
+        if (menuMode === "side" && sec) {
+          setMenuFolded(false);
+          window.dispatchEvent(new CustomEvent("tavern:side-open", { detail: sec }));
+        }
         setSheet(sec);
         return { did: "open_sheet", section: sec };
       }
@@ -706,7 +709,7 @@ function App() {
     const outside = (e) => {
       const t = e.target;
       const el = t && (t.closest ? t : t.parentElement);
-      if (el && el.closest(".sidebar, .menubar, .phone-nav, .menu, .overlay, .toast, .dialog")) return;
+      if (el && el.closest(".sidebar, .menubar, .topbar-menu, .topbar-menu-right, .phone-nav, .menu, .overlay, .toast, .dialog")) return;
       setSheet(null);
     };
     document.addEventListener("pointerdown", outside, true);
@@ -1041,23 +1044,17 @@ function App() {
         data-reading=${reading && shown ? "true" : "false"} data-write=${writeOpen ? "open" : "closed"}
         style=${settings.chat_font_size ? { "--text-reading": `${settings.chat_font_size}px` } : null}>
         <div class="scene" data-slot="scene" aria-hidden="true"></div>
-        ${menuMode === "top" && !topFolded && html`<nav class="menubar only-wide" data-slot="menubar" aria-label="Меню">
-          ${shown && html`<${IconButton} icon="chevron-down" label="Свернуть меню" class="fold-menu" data-slot="fold-menu"
-            onClick=${() => { setSheet(null); setMenuFolded(true); }} />`}
-          <span class="menubar-sections">
-            ${SECTIONS.map(([id, icon, label]) => html`<${IconButton} key=${id} icon=${icon} label=${label}
-              data-slot=${"menubar-" + id} aria-pressed=${sheet === id} aria-haspopup="true" aria-expanded=${sheet === id}
-              onClick=${() => setSheet(sheet === id ? null : id)} />`)}
-          </span>
-          <span class="spacer"></span>
-          <${IconButton} icon="search" label="Поиск: в этом чате или во всех" data-slot="menubar-search" onClick=${openSearch} />
-          <${IconButton} icon="wand" label=${assistantBusy ? "Помощник: есть работа" : "Помощник"}
-            class=${assistantBusy ? "has-mark" : ""} data-slot="menubar-assistant"
-            onClick=${assistantBusy ? openAssistantMark : openAssistant} />
-          <${IconButton} icon="settings" label="Настройки" data-slot="menubar-settings" onClick=${() => openSettings()} />
-        </nav>`}
         <div class="topbar" data-slot="topbar" data-folded=${(menuFolded && Boolean(shown)) ? "true" : "false"}
           data-home=${shown ? "false" : "true"} data-assistant-busy=${assistantBusy ? "true" : "false"}>
+          ${menuMode === "top" && !topFolded && html`<nav class="topbar-menu only-wide" data-slot="menubar" aria-label="Меню">
+            ${shown && html`<${IconButton} icon="chevron-down" label="Свернуть меню" class="fold-menu" data-slot="fold-menu"
+              onClick=${() => { setSheet(null); setMenuFolded(true); }} />`}
+            <span class="menubar-sections">
+              ${SECTIONS.map(([id, icon, label]) => html`<${IconButton} key=${id} icon=${icon} label=${label}
+                data-slot=${"menubar-" + id} aria-pressed=${sheet === id} aria-haspopup="true" aria-expanded=${sheet === id}
+                onClick=${() => setSheet(sheet === id ? null : id)} />`)}
+            </span>
+          </nav>`}
           ${menuFolded && Boolean(shown) && html`<span class="phone-folded" data-slot="phone-folded">
             <${IconButton} icon="menu" label="Развернуть верхнюю панель" data-slot="phone-unfold" onClick=${() => setMenuFolded(false)} />
             <button class="brand brand-home icon-btn" data-slot="phone-folded-home" title="На главную: чат останется в списке"
@@ -1113,6 +1110,13 @@ function App() {
           ${shown && html`<${IconButton} icon="notebook-pen" label="Заметки автора" class="only-wide"
             data-slot="notes-button" onClick=${() => setShowNotes(true)} />`}
           ${shown && html`<${MenuButton} label="Действия с чатом" class="export-chat" items=${chatMenu} />`}
+          ${menuMode === "top" && !topFolded && html`<span class="topbar-menu-right only-wide">
+            <${IconButton} icon="search" label="Поиск: в этом чате или во всех" data-slot="menubar-search" onClick=${openSearch} />
+            <${IconButton} icon="wand" label=${assistantBusy ? "Помощник: есть работа" : "Помощник"}
+              class=${assistantBusy ? "has-mark" : ""} data-slot="menubar-assistant"
+              onClick=${assistantBusy ? openAssistantMark : openAssistant} />
+            <${IconButton} icon="settings" label="Настройки" data-slot="menubar-settings" onClick=${() => openSettings()} />
+          </span>`}
         </div>
         ${shown
           ? html`

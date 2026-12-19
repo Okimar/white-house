@@ -229,7 +229,8 @@ export function LorebookEditor({ bookId, settings, chatId = null, connected = ""
     </div>`;
 }
 
-export function LorebookShelf({ settings, onError, onAskAssistant, chatId = null, showHeading = true }) {
+export function LorebookShelf({ settings, onError, onAskAssistant, chatId = null, showHeading = true,
+  collapsible = false, open = true, onToggle = null }) {
   const { data, error, reload } = useLoad(() => api.get("/lorebooks"), []);
   const [editing, setEditing] = useState(null);
   const fileInput = useRef(null);
@@ -271,9 +272,15 @@ export function LorebookShelf({ settings, onError, onAskAssistant, chatId = null
   ];
   const editingBook = books && books.find((b) => b.id === editing);
 
-  return html`<section class="lorebook-shelf" data-slot="lorebooks">
+  return html`<section class=${"lorebook-shelf" + (collapsible && !open ? " is-folded" : "")} data-slot="lorebooks">
     <div class="section-head">
-      ${showHeading && html`<h2>Лорбуки</h2>`}
+      ${showHeading && (collapsible
+        ? html`<button type="button" class="section-toggle" aria-expanded=${open ? "true" : "false"} onClick=${onToggle}>
+            <${Icon} name="chevron-down" class="section-chevron" />
+            <span>Лорбуки</span>
+            ${books !== null && html`<span class="muted section-count">${books.length}</span>`}
+          </button>`
+        : html`<h2>Лорбуки</h2>`)}
       <span class="spacer"></span>
       <${NewButton} label="Новый лорбук" slot="new-lorebook-button" onClick=${(e) => openMenu(e.currentTarget, [
         { icon: "pencil", label: "Заполнить самому", onClick: create },
@@ -283,8 +290,8 @@ export function LorebookShelf({ settings, onError, onAskAssistant, chatId = null
       ])} />
     </div>
     <input ref=${fileInput} type="file" accept=".json,application/json" hidden onChange=${pick} />
-    ${books === null && html`<${Pending} error=${error} onRetry=${reload} />`}
-    ${books && books.length === 0 && html`<${EmptyNote}
+    ${open && books === null && html`<${Pending} error=${error} onRetry=${reload} />`}
+    ${open && books && books.length === 0 && html`<${EmptyNote}
       icon="book-open"
       title="Лорбуков пока нет"
       hint="Лорбук — это база знаний о вашем мире: места, фракции, предметы, правила и факты. Нужные записи автоматически отправляются модели, когда в чате упоминается их тема.">
@@ -293,7 +300,7 @@ export function LorebookShelf({ settings, onError, onAskAssistant, chatId = null
         <button onClick=${() => fileInput.current.click()}><${Icon} name="file-up" /> Импортировать</button>
       </div>
     </${EmptyNote}>`}
-    ${books && books.length > 0 && html`<${GroupedItems} kind="lorebook" items=${books} idOf=${(b) => b.id}
+    ${open && books && books.length > 0 && html`<${GroupedItems} kind="lorebook" items=${books} idOf=${(b) => b.id}
       labelOf=${(b) => b.name} onError=${onError}
       onPress=${(b, el, tools) => openMenu(el, [{ icon: "book-open", label: "Открыть", onClick: () => setEditing(b.id) }, ...bookActions(b, tools)])}
       renderRow=${(b, tools) => html`<li key=${b.id}>
