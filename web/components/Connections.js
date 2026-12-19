@@ -131,7 +131,102 @@ export function Connections({ onChanged, onError }) {
       <summary>Несколько запросов сразу</summary>
       <${Parallel} connections=${connections} onError=${onError} />
     </details>
+    <details class="conn-more">
+      <summary>Распознавание речи (голосовой ввод)</summary>
+      <${SttSettings} connections=${connections} onError=${onError} />
+    </details>
   `;
+}
+
+function SttSettings({ connections, onError }) {
+  const [form, setForm] = useState(null);
+  const [apiKey, setApiKey] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    api.get("/stt/settings").then(setForm).catch((e) => onError(e.message));
+  }, []);
+
+  if (!form) return html`<p class="muted">Загрузка…</p>`;
+
+  const set = (k) => (v) => setForm((f) => ({ ...f, [k]: v }));
+  const save = async (e) => {
+    e?.preventDefault();
+    setSaving(true);
+    try {
+      const body = {
+        provider: form.provider,
+        connection_id: form.connection_id || "",
+        url: (form.url || "").trim(),
+        model: (form.model || "whisper-1").trim(),
+        language: (form.language || "").trim(),
+      };
+      if (apiKey.trim()) body.api_key = apiKey.trim();
+      const updated = await api.put("/stt/settings", body);
+      setForm(updated);
+      setApiKey("");
+      notify("Настройки голосового ввода сохранены", "ok");
+    } catch (err) {
+      onError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const clearKey = async () => {
+    setSaving(true);
+    try {
+      const updated = await api.put("/stt/settings", { ...form, api_key: "" });
+      setForm(updated);
+      setApiKey("");
+      notify("Ключ удалён", "ok");
+    } catch (err) {
+      onError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return html`<form class="stack" data-slot="stt-settings" onSubmit=${save}>
+    <p class="hint">Диктовка сообщений кнопкой микрофона в поле ввода. Можно использовать встроенное распознавание браузера (без ключа) или любой OpenAI-совместимый сервис (<code>/audio/transcriptions</code>: OpenAI Whisper, Groq, локальный faster-whisper).</p>
+    <label>Режим распознавания<br />
+      <${Select} value=${form.provider} onChange=${(e) => set("provider")(e.target.value)}>
+        <option value="off">Выключено</option>
+        <option value="browser">Браузер (Web Speech API, без ключа)</option>
+        <option value="openai">Сервис STT (OpenAI / Groq / Whisper)</option>
+      </${Select}>
+    </label>
+    ${form.provider === "openai" && html`
+      <label>Использовать существующее подключение<br />
+        <${Select} value=${form.connection_id || ""} onChange=${(e) => set("connection_id")(e.target.value)}>
+          <option value="">Свой адрес и ключ ниже</option>
+          ${connections.map((c) => html`<option key=${c.id} value=${c.id}>${c.name}</option>`)}
+        </${Select}>
+      </label>
+      ${!form.connection_id && html`
+        <label>Адрес сервиса STT<br />
+          <input value=${form.url || ""} placeholder="https://api.openai.com/v1 или http://127.0.0.1:8000/v1"
+            onInput=${(e) => set("url")(e.target.value)} />
+        </label>
+        <label>Ключ доступа ${form.has_key ? "(сохранён)" : "(не задан)"}<br />
+          <div class="row">
+            <input type="password" value=${apiKey} placeholder=${form.has_key ? "Оставьте пустым, чтобы не менять" : "sk-..."}
+              onInput=${(e) => setApiKey(e.target.value)} />
+            ${form.has_key && html`<button type="button" disabled=${saving} onClick=${clearKey}>Удалить ключ</button>`}
+          </div>
+        </label>`}
+      <label>Модель STT<br />
+        <input value=${form.model || ""} placeholder="whisper-1 / whisper-large-v3-turbo"
+          onInput=${(e) => set("model")(e.target.value)} />
+      </label>`}
+    ${form.provider !== "off" && html`
+      <label>Язык речи (пусто — авто)<br />
+        <input value=${form.language || ""} placeholder="ru, en, uk…"
+          onInput=${(e) => set("language")(e.target.value)} />
+      </label>`}
+    <div class="row">
+      <button type="submit" class="primary" disabled=${saving}>${saving ? "Сохранение…" : "Сохранить"}</button>
+    </div>
+  </form>`;
 }
 
 function NewConnection({ catalog, onCreated, onCancel, onError }) {

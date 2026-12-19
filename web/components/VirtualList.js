@@ -29,6 +29,7 @@ export function VirtualList({ items, renderItem, onReachTop, resetKey, jumpTo, s
   const heights = useRef(new Map()); // item key -> measured height
   const stuck = useRef(true); // pinned to the bottom
   const anchor = useRef(null); // { id, offset } of the first item before an update
+  const prevFirstKey = useRef(null); // detects real prepends of older messages above the viewport
   const [, redraw] = useState(0);
   const [viewport, setViewport] = useState({ top: 0, height: 600 });
   const viewportRef = useRef(viewport); // the last window drawn, read by onScroll
@@ -67,7 +68,7 @@ export function VirtualList({ items, renderItem, onReachTop, resetKey, jumpTo, s
   // Unmeasured items are guessed from the measured ones, so corrections stay small.
   let sum = 0;
   for (const h of heights.current.values()) sum += h;
-  const estimate = heights.current.size ? Math.min(400, Math.max(40, sum / heights.current.size)) : ESTIMATE;
+  const estimate = heights.current.size ? Math.min(1600, Math.max(40, sum / heights.current.size)) : ESTIMATE;
   const heightOf = (id) => heights.current.get(id) ?? estimate;
   const offsets = [];
   let total = 0;
@@ -119,6 +120,8 @@ export function VirtualList({ items, renderItem, onReachTop, resetKey, jumpTo, s
     heights.current = new Map();
     stuck.current = true;
     anchor.current = null;
+    prevFirstKey.current = null;
+    jump.current = null;
     showJumpRef.current = false;
     setShowJump(false);
   }, [resetKey]);
@@ -148,22 +151,50 @@ export function VirtualList({ items, renderItem, onReachTop, resetKey, jumpTo, s
     const el = box.current;
     if (!el) return;
     if (jump.current && Date.now() > jump.current.until) jump.current = null;
-    // Never write scrollTop while the finger (or its inertia) owns the scroll, or while an inline
-    // message editor is open inside the list (writing scrollTop on keystrokes/resizes shakes the screen).
+    const firstKey = items.length ? keyOf(items[0]) : null;
+    const prevFirst = prevFirstKey.current;
+    const prevFirstIdx = prevFirst !== null && firstKey !== null && firstKey !== prevFirst
+      ? items.findIndex((i) => keyOf(i) === prevFirst)
+      : -1;
+    const prepended = prevFirstIdx > 0;
+    prevFirstKey.current = firstKey;
+
     const editingInline = Boolean(el.querySelector(".msg-edit-wrap"));
-    if ((userScrolling() || editingInline) && !jump.current) {
-      if (editingInline) anchor.current = captureAnchor(el.scrollTop);
-      return;
-    }
     const jumpIndex = jump.current ? items.findIndex((i) => i.id === jump.current.id) : -1;
     if (jumpIndex >= 0) {
       stuck.current = false;
-      if (Math.abs(offsets[jumpIndex] - el.scrollTop) > 1) el.scrollTop = offsets[jumpIndex];
+      const target = offsets[jumpIndex];
+      if (Math.abs(target - el.scrollTop) > 1) {
+        el.scrollTop = target;
+        if (Math.abs(target - viewportRef.current.top) > REDRAW_PX) {
+          setViewportBoth({ top: target, height: el.clientHeight });
+        }
+      }
+    } else if (prepended && !stuck.current) {
+      // Prepending older messages above the viewport must shift scrollTop immediately even while
+      // userScrolling() is active (touch inertia / fast wheel); otherwise overflow-anchor: none
+      // leaves scrollTop near 0, jumping to the oldest loaded item and cascading to message #1.
+      let target = el.scrollTop + offsets[prevFirstIdx];
+      if (anchor.current) {
+        const idx = items.findIndex((i) => keyOf(i) === anchor.current.id);
+        if (idx >= 0) target = offsets[idx] - anchor.current.offset;
+      }
+      target = Math.max(0, target);
+      if (Math.abs(target - el.scrollTop) > 1) {
+        el.scrollTop = target;
+        if (Math.abs(target - viewportRef.current.top) > REDRAW_PX || target < REDRAW_PX) {
+          setViewportBoth({ top: target, height: el.clientHeight });
+        }
+      }
+    } else if ((userScrolling() || editingInline) && !jump.current) {
+      // Never write scrollTop during normal scrolling (finger inertia) or inline editing.
+      if (editingInline) anchor.current = captureAnchor(el.scrollTop);
+      return;
     } else if (stuck.current) {
       el.scrollTop = el.scrollHeight;
     } else if (anchor.current) {
       const idx = items.findIndex((i) => keyOf(i) === anchor.current.id);
-      if (idx > 0 && Math.abs(offsets[idx] - anchor.current.offset - el.scrollTop) > 1) {
+      if (idx >= 0 && Math.abs(offsets[idx] - anchor.current.offset - el.scrollTop) > 1) {
         el.scrollTop = offsets[idx] - anchor.current.offset;
       }
     }

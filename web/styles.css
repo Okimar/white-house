@@ -365,6 +365,15 @@ body { padding-top: var(--notice-h, 0px); box-sizing: border-box; }
    modes, owner 2026-11-22); the spelling layer lives here too, so it lines up with the box */
 .composer-field { position: relative; display: flex; flex: 1 0 100%; min-width: 0; }
 .composer-field > textarea { padding-right: 48px; }
+.composer-field.has-send-plugin > textarea { padding-right: 88px; }
+.app .composer-field .composer-send-plugin {
+  position: absolute; right: 42px; bottom: 0; z-index: 2; width: var(--tap-min); min-width: var(--tap-min);
+  height: var(--tap-min); min-height: var(--tap-min); padding: 0; border: 0; background: transparent;
+  color: var(--muted); font-size: 16px; display: inline-flex; align-items: center; justify-content: center;
+}
+.app .composer-field .composer-send-plugin:not(:disabled):hover { color: var(--accent); }
+.app .composer-field .composer-send-plugin:disabled { opacity: 0.4; }
+.composer-mic.recording { color: var(--danger) !important; background: color-mix(in srgb, var(--danger) 14%, transparent); border-radius: var(--radius-sm); animation: assistant-pulse 1.2s ease-in-out infinite; }
 .app .composer-field [data-slot="send-button"], .app .composer-field [data-slot="stop-button"] {
   position: absolute; right: 2px; bottom: 0; z-index: 2; font-size: 0; gap: 0; width: var(--tap-min);
   min-width: var(--tap-min); height: var(--tap-min); min-height: var(--tap-min); padding: 0; justify-content: center;
@@ -1177,10 +1186,12 @@ input.num { width: 4.5em; }
 .warn { color: var(--danger); border: 1px solid var(--danger); border-radius: var(--radius-sm); padding: 8px; }
 
 /* The assistant over the chat (stage 8б): a floating window, full width on a phone */
-.assistant { position: fixed; right: 16px; bottom: 112px; z-index: 30; width: min(420px, calc(100vw - 32px));
-  height: min(560px, calc(100dvh - 128px)); display: flex; flex-direction: column; background: var(--dialog-bg);
+.assistant { position: fixed; right: 16px; bottom: 112px; z-index: 30; width: min(460px, calc(100vw - 32px));
+  height: min(620px, calc(100dvh - 128px)); display: flex; flex-direction: column; background: var(--dialog-bg);
   border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 8px 32px rgba(0, 0, 0, .24); overflow: hidden;
-  overscroll-behavior: contain; animation: assistant-enter 180ms var(--ease-out); }
+  overscroll-behavior: contain; animation: assistant-enter 180ms var(--ease-out);
+  transition: width 160ms var(--ease-out), height 160ms var(--ease-out); }
+.assistant.expanded { width: min(740px, calc(100vw - 32px)); height: min(820px, calc(100dvh - 80px)); right: 16px; bottom: 48px; }
 @keyframes assistant-enter {
   from { opacity: 0; transform: translateY(8px) scale(0.985); }
   to { opacity: 1; transform: translateY(0) scale(1); }
@@ -1207,10 +1218,31 @@ input.num { width: 4.5em; }
 .assistant-folded-chip:active { transform: scale(0.97); }
 .assistant-folded-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .assistant-folded-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.assistant-settings { display: flex; flex-direction: column; gap: 8px; padding: 8px; border-bottom: 1px solid var(--line); font-size: var(--text-sm); line-height: 1.45; }
-.assistant-settings .row { gap: 8px; flex-wrap: wrap; align-items: flex-end; }
+.assistant-head .icon-btn.is-active { background: color-mix(in srgb, var(--accent) 16%, var(--panel)); color: var(--accent); }
+.assistant-body[hidden], .assistant-input[hidden] { display: none !important; }
+.assistant-subhead { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--dialog-bg); flex: none; }
+.assistant-subhead strong { font-size: var(--text-sm); font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.assistant-subhead .spacer { flex: 1 1 0; min-width: 0; }
+.assistant-back-btn { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0 10px 0 6px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel); color: var(--fg); font-size: var(--text-sm); cursor: pointer; flex: none; }
+.assistant-back-btn:hover { background: var(--raised); }
+.assistant-skills-link { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-sm); flex: none; }
+.assistant-settings { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; padding: 0; font-size: var(--text-sm); line-height: 1.45; overflow: hidden; }
+.assistant-settings-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+.assistant-set-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel); }
+.assistant-set-title { margin: 0; font-size: var(--text-sm); font-weight: 600; color: var(--fg); }
+.assistant-set-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
+.assistant-field { display: flex; flex-direction: column; gap: 4px; font-size: var(--text-xs); color: var(--muted); min-width: 0; }
+.assistant-field > span { font-weight: 500; }
+.assistant-field input, .assistant-field select, .assistant-field .select-btn { width: 100%; box-sizing: border-box; }
+.assistant-check { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: var(--text-sm); color: var(--fg); }
+.assistant-check input[type="checkbox"] { flex: none; width: 18px; height: 18px; margin: 1px 0 0; }
+.assistant-custom-prompt { width: 100%; box-sizing: border-box; min-height: 88px; resize: vertical; font: inherit; font-size: var(--text-sm); line-height: 1.45; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--dialog-bg); color: var(--fg); }
+.assistant-custom-prompt:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.assistant-set-actions { display: flex; align-items: center; gap: 8px; }
+.assistant-set-details summary { cursor: pointer; font-weight: 500; color: var(--text2); padding: 2px 0; }
 .assistant-settings select, .assistant-settings .select-btn { max-width: 100%; }
-.assistant-settings input[type="number"] { width: 8em; font-variant-numeric: tabular-nums; }
+.assistant-settings input[type="number"] { font-variant-numeric: tabular-nums; }
+.assistant-convs { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .assistant-body { flex: 1; overflow-y: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 10px; }
 .assistant-msg { white-space: pre-wrap; padding: 8px 12px; border-radius: var(--radius-sm); background: var(--panel);
   font-size: var(--text-sm); line-height: 1.5; border: 1px solid var(--line); color: var(--fg);
@@ -1321,13 +1353,13 @@ div.assistant-line { display: flex; gap: 6px; align-items: center; }
 .assistant-msg.report { border-left: 3px solid var(--accent); background: var(--panel); }
 .assistant-msg.inbox { opacity: .9; }
 .assistant-role { display: grid; grid-template-columns: 1fr; gap: 4px; padding: 6px 0; border-bottom: 1px dashed var(--line); }
-.assistant-memory { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--line); padding-top: 8px; }
+.assistant-memory { display: flex; flex-direction: column; gap: 6px; }
 .assistant-memory .row { display: flex; gap: 6px; align-items: center; }
 .assistant-memory input { flex: 1; min-width: 0; min-height: var(--tap); font-size: 16px; }
 .assistant-memory .icon-btn { flex: none; min-width: var(--tap); min-height: var(--tap); }
-.assistant-settings { max-height: 55vh; overflow-y: auto; overscroll-behavior: contain; }
 @media (pointer: coarse) {
-  .assistant-settings input, .assistant-settings select, .assistant-settings .select-btn { min-height: var(--tap); font-size: 16px; }
+  .assistant-settings input, .assistant-settings select, .assistant-settings .select-btn, .assistant-back-btn { min-height: var(--tap); font-size: 16px; }
+  .assistant-custom-prompt { font-size: 16px; }
 }
 .assistant-thinking { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-sm); font-weight: 500; padding: 6px 14px;
   background: color-mix(in srgb, var(--accent) 10%, var(--panel)); border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--line));
@@ -1414,10 +1446,11 @@ div.assistant-line { display: flex; gap: 6px; align-items: center; }
   @media (pointer: coarse) {
     .assistant-head .icon-btn::after { content: ""; position: absolute; inset: -4px; z-index: 1; }
   }
-  .assistant-conv-btn { flex: 1 1 auto; max-width: min(140px, calc(100vw - 210px)); min-width: 0; }
+  .assistant-conv-btn { flex: 1 1 auto; max-width: min(140px, calc(100vw - 240px)); min-width: 0; }
   .assistant-folded-chip { max-width: min(220px, calc(100% - 96px)); min-height: var(--tap); }
   .assistant-body { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
-  .assistant-settings { flex: 1; min-height: 0; max-height: none; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+  .assistant-settings { flex: 1; min-height: 0; max-height: none; overflow: hidden; }
+  .assistant-settings-scroll { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
   .assistant-input { padding: 8px 8px max(8px, env(safe-area-inset-bottom)); gap: 6px; }
   .assistant-card-actions button, .assistant-plan-actions button { min-height: var(--tap); flex: 1 1 120px; }
   .assistant-ask .row button { min-height: var(--tap); flex: 1 1 100px; }

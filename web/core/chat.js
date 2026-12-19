@@ -141,6 +141,7 @@ export function useChat(chatId, onError) {
 
   useEffect(() => {
     stopFollowing();
+    loadingOlder.current = false;
     setStreams({});
     setState(EMPTY);
     if (!chatId) return undefined;
@@ -181,19 +182,25 @@ export function useChat(chatId, onError) {
     loadOlder: useCallback(async () => {
       const s = stateRef.current;
       if (loadingOlder.current || !s.hasMore || !s.messages.length) return;
+      const reqChat = chatId;
       loadingOlder.current = true;
       try {
         const page = await api.get(
-          `/chats/${chatId}/messages?limit=${PAGE}&before_depth=${s.messages[0].depth}`);
+          `/chats/${reqChat}/messages?limit=${PAGE}&before_depth=${s.messages[0].depth}`);
+        if (chatRef.current !== reqChat) return;
         setState((cur) => {
           const existingIds = new Set(cur.messages.map((m) => m.id));
           const fresh = page.messages.filter((m) => !existingIds.has(m.id));
           return { ...cur, hasMore: page.has_more, messages: [...fresh, ...cur.messages] };
         });
       } catch (e) {
-        onError(e.message);
+        if (chatRef.current === reqChat) onError(e.message);
       } finally {
-        loadingOlder.current = false;
+        // Wait one macrotask so Preact commits the prepended items and VirtualList shifts scrollTop
+        // away from 0 before another scroll event can trigger the next page.
+        setTimeout(() => {
+          if (chatRef.current === reqChat) loadingOlder.current = false;
+        }, 0);
       }
     }, [chatId, onError]),
     // replyRole: who the generated message is saved as (user / assistant / system).

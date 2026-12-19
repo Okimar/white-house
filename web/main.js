@@ -243,6 +243,7 @@ function App() {
   const [pickingNewChat, setPickingNewChat] = useState(false); // «Новый чат с…»
   const [showCharacterChats, setShowCharacterChats] = useState(false); // «Все чаты с <имя>» from the chat menu
   const [showSearch, setShowSearch] = useState(false); // the search across all chats
+  const [searchSeed, setSearchSeed] = useState(null); // { query, place } when opened programmatically
   const [pendingFound, setPendingFound] = useState(null); // a result in another chat, shown once that chat is loaded
   const [assistantMsg, setAssistantMsg] = useState(null); // a conversation message to scroll to
   const [assistantConv, setAssistantConv] = useState(""); // a conversation to open (from the 🪄 mark)
@@ -439,9 +440,22 @@ function App() {
       if (action === "open_chat") {
         const cid = payload.chat_id;
         if (!cid) throw new Error("Укажите chat_id");
-        open(cid);
-        if (payload.message_id) setPendingFound({ chat_id: cid, id: payload.message_id });
-        return { did: "open_chat", chat_id: cid };
+        if (cid !== chatId) open(cid);
+        if (payload.message_id) {
+          const hit = {
+            chat_id: cid,
+            id: payload.message_id,
+            depth: typeof payload.depth === "number" ? payload.depth : 0,
+            on_path: payload.on_path !== undefined ? Boolean(payload.on_path) : true,
+          };
+          if (cid === chatId && chat.chat) showFound(hit).catch((e) => onError(e.message));
+          else setPendingFound(hit);
+        }
+        return { did: "open_chat", chat_id: cid, message_id: payload.message_id || null };
+      }
+      if (action === "create_new_chat") {
+        await newChat(payload.character_id || null);
+        return { did: "create_new_chat", character_id: payload.character_id || null };
       }
       if (action === "open_settings") {
         setShowSettings(payload.tab || "main");
@@ -454,6 +468,7 @@ function App() {
         setEditingCharacter(undefined);
         setEditingLorebook(null);
         setShowSearch(false);
+        setSearchSeed(null);
         setPromptOf(null);
         setPickingNewChat(false);
         setShowCharacterChats(false);
@@ -464,6 +479,11 @@ function App() {
       if (action === "open_character") {
         setEditingCharacter(payload.character_id === undefined ? null : payload.character_id);
         return { did: "open_character", character_id: payload.character_id ?? null };
+      }
+      if (action === "open_character_chats") {
+        if (!chat.chat && !payload.character_id) throw new Error("Откройте чат с персонажем или укажите character_id");
+        setShowCharacterChats(true);
+        return { did: "open_character_chats" };
       }
       if (action === "open_lorebook") {
         if (!payload.lorebook_id) throw new Error("Укажите lorebook_id");
@@ -480,7 +500,20 @@ function App() {
         setShowNotes(true);
         return { did: "open_notes" };
       }
-      if (action === "open_search") { openSearch(); return { did: "open_search" }; }
+      if (action === "open_search") {
+        const seedPlace = payload.scope === "assistant" ? "assistant" : (payload.scope === "chats" ? "chats" : "");
+        setSearchSeed({ query: String(payload.query || ""), place: seedPlace });
+        openSearch();
+        return { did: "open_search", query: String(payload.query || "") };
+      }
+      if (action === "open_search_in_chat") {
+        if (!chat.chat) throw new Error("Сначала откройте чат");
+        const q = String(payload.query || "").trim();
+        if (!q) throw new Error("Укажите query для поиска по чату");
+        setSearchSeed({ query: q, place: "this" });
+        openSearch();
+        return { did: "open_search_in_chat", query: q };
+      }
       if (action === "open_prompt") {
         const mid = payload.message_id;
         const msg = mid ? chat.messages.find((m) => m.id === mid) : [...chat.messages].reverse().find((m) => m.role === "assistant");
@@ -488,13 +521,27 @@ function App() {
         setPromptOf(msg);
         return { did: "open_prompt", message_id: msg.id };
       }
+      if (action === "open_branches") {
+        const mid = payload.message_id;
+        if (!mid) throw new Error("Укажите message_id");
+        const res = await api.get(`/messages/${mid}/branches`);
+        return { did: "open_branches", message_id: mid, branches: res.branches || [] };
+      }
       if (action === "open_sheet") {
         const sec = payload.section || null;
         if (sec && !["chats", "characters", "lorebooks"].includes(sec)) throw new Error("section: chats | characters | lorebooks | null");
+        if (menuMode === "side" && sec) setMenuFolded(false);
         setSheet(sec);
         return { did: "open_sheet", section: sec };
       }
       if (action === "open_new_chat_picker") { setPickingNewChat(true); return { did: "open_new_chat_picker" }; }
+      if (action === "open_plugin_window") {
+        const pid = String(payload.plugin_id || "").trim();
+        const win = pluginUi.windows.find((w) => w.owner === pid);
+        if (!win) throw new Error(`Окно дополнения «${pid}» не найдено или выключено`);
+        win.open();
+        return { did: "open_plugin_window", plugin_id: pid };
+      }
       if (action === "set_menu_mode") {
         const mode = payload.mode === "side" ? "side" : "top";
         setMenuMode(mode);
@@ -514,6 +561,38 @@ function App() {
         chooseShowHidden(Boolean(payload.enabled));
         return { did: "set_show_hidden_notes", enabled: Boolean(payload.enabled) };
       }
+      if (action === "set_chat_view") {
+        const view = String(payload.view || "");
+        if (!["", "bubbles", "document"].includes(view)) throw new Error("view: bubbles | document | ''");
+        if (chatId) await setChatView(view);
+        else await api.put("/settings", { chat_view: view || "bubbles" }).then(refresh);
+        return { did: "set_chat_view", view };
+      }
+      if (action === "set_chat_density") {
+        const density = payload.density === "roomy" ? "roomy" : "compact";
+        await api.put("/settings", { chat_density: density });
+        await refresh();
+        return { did: "set_chat_density", density };
+      }
+      if (action === "set_chat_font_size") {
+        const sz = payload.size;
+        await api.put("/settings", { chat_font_size: sz === null || sz === "" ? "" : Math.max(12, Math.min(28, Number(sz))) });
+        await refresh();
+        return { did: "set_chat_font_size", size: sz };
+      }
+      if (action === "set_thinking_display") {
+        const mode = String(payload.mode || "");
+        if (!["folded", "open", "hidden"].includes(mode)) throw new Error("mode: folded | open | hidden");
+        await api.put("/settings", { thinking_display: mode });
+        await refresh();
+        return { did: "set_thinking_display", mode };
+      }
+      if (action === "set_message_actions") {
+        const mode = payload.mode === "always" ? "always" : "menu";
+        await api.put("/settings", { message_actions: mode });
+        await refresh();
+        return { did: "set_message_actions", mode };
+      }
       if (action === "set_composer_text") {
         const cb = getComposerBridge();
         if (!cb) throw new Error("Поле ввода сейчас не открыто (сначала откройте чат)");
@@ -525,10 +604,25 @@ function App() {
       if (action === "scroll_to_message") {
         const mid = payload.message_id;
         if (!mid) throw new Error("Укажите message_id");
-        const found = chat.messages.find((m) => m.id === mid);
-        if (!found) throw new Error("Сообщение не найдено в открытом чате");
-        showFound(found);
+        const hit = {
+          id: mid,
+          depth: typeof payload.depth === "number" ? payload.depth : 0,
+          on_path: payload.on_path !== undefined ? Boolean(payload.on_path) : true,
+        };
+        await showFound(hit);
         return { did: "scroll_to_message", message_id: mid };
+      }
+      if (action === "scroll_to_bottom") {
+        const list = document.querySelector(".vlist");
+        if (!list) throw new Error("Чат не открыт");
+        list.scrollTop = list.scrollHeight;
+        return { did: "scroll_to_bottom" };
+      }
+      if (action === "scroll_to_top") {
+        const list = document.querySelector(".vlist");
+        if (!list) throw new Error("Чат не открыт");
+        list.scrollTop = 0;
+        return { did: "scroll_to_top" };
       }
       throw new Error(`Неизвестное действие интерфейса: ${action}`);
     },
@@ -1237,8 +1331,10 @@ function App() {
         }} />`}
       ${promptOf && html`<${PromptView} message=${promptOf} onClose=${() => setPromptOf(null)} onError=${onError} />`}
       ${showSearch && html`<${Search} characters=${characters} chatId=${shown ? chatId : null}
-        chatTitle=${shown ? (chat.chat.title || "").trim() : ""} onOpen=${openFound} onError=${onError}
-        onClose=${() => setShowSearch(false)} />`}
+        chatTitle=${shown ? (chat.chat.title || "").trim() : ""}
+        initialQuery=${searchSeed?.query || ""} initialPlace=${searchSeed?.place || ""}
+        onOpen=${openFound} onError=${onError}
+        onClose=${() => { setShowSearch(false); setSearchSeed(null); }} />`}
       ${pickingNewChat && html`<${NewChatPicker} characters=${characters} chats=${chats}
         onPick=${(id) => { setPickingNewChat(false); newChat(id); }}
         onImportFile=${(file) => { setPickingNewChat(false); importChat(file); }}

@@ -11,7 +11,7 @@ export function setAssistantUiBridge(controller) {
 }
 
 const SENSITIVE_TEXT = /разрешить эффекты|восстановить копию|api[\s_-]?key|ключ доступа|пароль приложения/i;
-const MAX_CONTROLS = 80;
+const MAX_CONTROLS = 120;
 
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
@@ -62,9 +62,9 @@ function describeControl(el) {
 }
 
 function collectVisibleControls() {
-  const dialogs = [...document.querySelectorAll(".overlay [role='dialog'], .menu[role='menu']")].filter(isVisible);
+  const dialogs = [...document.querySelectorAll(".overlay [role='dialog'], .menu[role='menu'], .select-list")].filter(isVisible);
   const scope = dialogs.length ? dialogs[dialogs.length - 1] : document.body;
-  const nodes = scope.querySelectorAll("button, a[href], input, select, textarea, summary, [role='tab'], [role='menuitem']");
+  const nodes = scope.querySelectorAll("button, a[href], input, select, textarea, summary, [role='tab'], [role='menuitem'], [role='option'], [role='switch'], [role='checkbox'], [role='button']");
   const controls = [];
   for (const el of nodes) {
     if (controls.length >= MAX_CONTROLS) break;
@@ -86,7 +86,7 @@ function findTarget(payload) {
   } else if (slot && typeof slot === "string") {
     candidates.push(...document.querySelectorAll(`[data-slot="${CSS.escape(slot)}"]`));
   } else {
-    candidates.push(...document.querySelectorAll("button, a[href], input, select, textarea, summary, [role='tab'], [role='menuitem'], [role='button']"));
+    candidates.push(...document.querySelectorAll("button, a[href], input, select, textarea, summary, [role='tab'], [role='menuitem'], [role='option'], [role='switch'], [role='checkbox'], [role='button']"));
   }
   const visible = candidates.filter((el) => isVisible(el) && !isSensitive(el));
   if (ariaLabel) {

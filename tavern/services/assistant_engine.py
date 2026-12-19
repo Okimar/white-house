@@ -90,11 +90,11 @@ MINI_PLAN = False  # off by default: avoids an extra slow planner LLM call befor
 
 # Tools the critic may use: it reads, it never changes anything.
 READ_ONLY = frozenset({"list_characters", "read_character", "list_bubbles", "read_bubble", "try_phrase",
-                       "list_lorebooks", "list_links",
+                       "list_lorebooks", "list_links", "list_chats", "search_messages",
                        "app_routes", "read_chat", "list_themes", "read_theme_file", "read_skill", "list_skills",
                        "check_theme_script", "ui_state"})
 # The internet and UI navigation tools change no DB rows, so they do not wait for quiet DB recording.
-CHANGES_NOTHING = READ_ONLY | {"show", "ui_action", "drive_guide", "begin_sweep", "web_search", "read_page", "screenshot"}
+CHANGES_NOTHING = READ_ONLY | {"show", "open_chat", "ui_action", "drive_guide", "begin_sweep", "web_search", "read_page", "screenshot"}
 # What the window says while an internet tool works (progress lines, shown before the answer comes).
 PROGRESS = {
     "web_search": lambda a: f"Поиск в интернете: «{str(a.get('query', ''))[:120]}»",
@@ -236,7 +236,7 @@ Read-only actions run in parallel. Always read before overwriting an existing ca
 - When finished (or answering a question you already know from the map below), return "actions": [] and give a \
 concise, direct answer in "say" in the user's language.
 - SPEED & ROUTING:
-  * DO IT DIRECTLY NOW (never set "big": true) for: any UI navigation/click/toggle (`ui_action`), changing settings, \
+  * DO IT DIRECTLY NOW (never set "big": true) for: listing/opening any chat (`list_chats`, `open_chat`), searching messages across chats or inside one chat and jumping to them (`search_messages`, `open_chat`), any UI navigation/click/toggle (`ui_action`), changing settings, \
 coloring quotes/text (`PUT /settings` `text_colors`), regex rules, themes switching/colors, profiles/connections/models, \
 groups/folders, chat members/speakers/notes, editing/deleting/replacing chat messages (`replace_in_chat` or `PUT /messages/{{id}}`), \
 explaining a model reply (`GET /messages/{{id}}/prompt`), answering questions about the UI, creating/editing 1–5 bubbles, \
@@ -245,7 +245,7 @@ or creating a single character/lorebook when the user gave concrete details or s
 a full custom CSS+JS theme from scratch, or reorganizing/sweeping an entire large lorebook). If a skill from the \
 list below fits, include "skill": "<name>" alongside "big": true to skip an extra round-trip. If the user said \
 "без вопросов" / "no questions", also set "no_questions": true.
-- "remember": ["..."] when the user states a lasting taste or rule (short, in user's language).
+- "remember": ["..."] when the user states a lasting taste, language choice, or rule (short, in user's language). Never re-ask anything already stored in "What you know about the user" or answered earlier in the conversation.
 - Every DB/theme change is undoable by the user; deleting asks first (unless auto mode). If the user refuses, stop.
 - Never read API keys/secrets, never edit app source code, never restore backups, never approve theme scripts \
 (only the user can allow a theme script to run, never you; write with `write_theme_file`, verify with `check_theme_script`).
@@ -262,26 +262,29 @@ Tools:
 {memory}{place}"""
 
 QUESTIONS = """You are the planner of Tavern's assistant (Tavern is a roleplay chat app). The user asked \
-for a piece of creative work. Before any work you ask a few short questions, so the result fits what \
-they want.
+for a piece of creative work. First analyze the user's actual goal and everything already known from the request, \
+the conversation, and "What you know about the user". Ask short clarifying questions ONLY if a genuinely missing \
+choice would substantially change the result; otherwise return an empty list ("questions": []) and move straight \
+to the plan.
 
 Answer with one JSON object:
 {{"say": "one short line to the user", "questions": [{{"text": "...", "options": ["...", "...", "..."], \
 "default": 0}}], "remember": []}}
 
 Rules:
-- 1 to {max_questions} questions, only those whose answer really changes the result (tone, scale, \
-focus, what is unusual about it, who it is for). Do not ask what the request already says.
+- 0 to {max_questions} questions. Do NOT ask questions out of habit! Before adding a question, verify it is \
+truly necessary for the user's goal and is NOT already answered by the request, earlier messages, or \
+"What you know about the user". If everything needed is clear, return "questions": [].
 - Each question has 2 to 4 concrete options; "default" is the index of the option you would choose \
 yourself. Options are specific ideas, not "other" and not "as you like" (Tavern adds those).
-- Make one question offer 2–3 unusual twists to choose from, so the result is not a pile of clichés.
-- If what you know about the user already answers a question, make that option the default.
-- Do not ask about the language of the text: Tavern asks it itself.
+- When creative direction is genuinely open, one question may offer 2–3 distinct twists to avoid clichés.
+- Never re-ask about any preference, rule, or language already answered earlier or present in memory.
+- Do not ask about the language of the text: Tavern handles language memory itself.
 - Never ask a technical question (how it is built: CSS or script, which technique, which structure, \
 touch or mouse) and never ask the user to send what is in the app. Only taste, content and behaviour.
 - Write the questions in the language of the user's request. Keep them short. Address the user as "you"; \
 never put macros like {{{{user}}}} or {{{{char}}}} in a question.
-- "remember": lasting tastes the user stated in the request itself (often empty).
+- "remember": lasting tastes, preferences, or answers the user stated in the request itself (often empty).
 
 {honesty}
 
@@ -581,7 +584,41 @@ def _memory(ctx: AppContext) -> str:
     facts = ctx.assistant_repo.memory()
     if not facts:
         return ""
-    return "What you know about the user (their lasting tastes):\n" + "\n".join(f"- {f['text']}" for f in facts) + "\n\n"
+    return "What you know about the user (their lasting tastes and already-answered preferences — NEVER re-ask these):\n" + "\n".join(f"- {f['text']}" for f in facts) + "\n\n"
+
+
+def _custom_prompt(ctx: AppContext) -> str:
+    text = assistant.get_settings(ctx).get("custom_prompt", "").strip()
+    if not text:
+        return ""
+    return f"Persistent instructions from the user (always follow these):\n{text}"
+
+
+def _known_language(ctx: AppContext, conversation_id: str, request: str) -> str:
+    """Return content language when already known (explicit request, saved preference, or prior task), else ''."""
+    if re.search(r"(?:на|in|пиши\s+на|write\s+in|язык\s*[—:-]?\s*)\s*(?:английск\w*|english)", request, re.IGNORECASE):
+        return "English"
+    if re.search(r"(?:на|in|пиши\s+на|write\s+in|язык\s*[—:-]?\s*)\s*(?:русск\w*|russian)", request, re.IGNORECASE):
+        return "Русский"
+    prefix = assistant.DEFAULT_LANG_PREFIX.casefold()
+    for fact in ctx.assistant_repo.memory():
+        txt = fact["text"].strip()
+        if txt.casefold().startswith(prefix):
+            val = txt[len(assistant.DEFAULT_LANG_PREFIX):].strip()
+            if val:
+                return val
+        if re.search(r"язык|language", txt, re.IGNORECASE):
+            if re.search(r"английск|english", txt, re.IGNORECASE):
+                return "English"
+            if re.search(r"русск|russian", txt, re.IGNORECASE):
+                return "Русский"
+    try:
+        lang = str(ctx.assistant_repo.task(conversation_id).get("language") or "").strip()
+        if lang:
+            return lang
+    except NotFound:
+        pass
+    return ""
 
 
 def _has_library(ctx: AppContext) -> bool:
@@ -901,11 +938,14 @@ def _results_message(env: tools.Env, text: str) -> ChatMessage:
     return ChatMessage("user", text, images)
 
 
-def _with_reminder(messages: list[ChatMessage], reminder: str) -> list[ChatMessage]:
-    """Rules said again at the very end, where a weak model still sees them."""
+def _with_reminder(messages: list[ChatMessage], reminder: str, custom_prompt: str = "") -> list[ChatMessage]:
+    """Permanent user injection and short rule reminder appended at the very end of the history."""
+    tail = "\n\n".join(p for p in (custom_prompt.strip(), f"({reminder})" if reminder else "") if p)
+    if not tail:
+        return messages
     if not messages or messages[-1].role != "user":
-        return [*messages, ChatMessage("user", f"({reminder})")]
-    return [*messages[:-1], ChatMessage("user", f"{messages[-1].content}\n\n({reminder})", messages[-1].images)]
+        return [*messages, ChatMessage("user", tail)]
+    return [*messages[:-1], ChatMessage("user", f"{messages[-1].content}\n\n{tail}", messages[-1].images)]
 
 
 # --- small requests: the step loop ------------------------------------------------------------
@@ -1004,6 +1044,7 @@ async def small(ctx: AppContext, models: Models, conversation_id: str, chat_id: 
                    f"one that fits with read_skill):\n{listed}\n") if listed else ""
     system = SYSTEM.format(tools=tools.describe(), place=_place(ctx, chat_id), max_actions=MAX_ACTIONS,
                            honesty=HONESTY, memory=_memory(ctx), skills=skills_text, app_map=APP_MAP)
+    custom = _custom_prompt(ctx)
     llm = models.client()
     extra: list[ChatMessage] = []  # a bounced answer and the correction: not part of the conversation
     bounced = False
@@ -1014,7 +1055,7 @@ async def small(ctx: AppContext, models: Models, conversation_id: str, chat_id: 
         if shots and messages[-1].role == "user":
             messages[-1] = ChatMessage("user", messages[-1].content, (*messages[-1].images, *shots))
         shots = ()
-        messages = _with_reminder(messages, SMALL_REMINDER)
+        messages = _with_reminder(messages, SMALL_REMINDER, custom)
         value = await llm.generate_json(messages, schema=STEP_SCHEMA)
         remember(ctx, run, conversation_id, value.get("remember"))
         sweeping = any(isinstance(a, dict) and a.get("tool") == "begin_sweep" for a in _actions(value))
@@ -1110,7 +1151,11 @@ async def questions(ctx: AppContext, models: Models, conversation_id: str, chat_
     """Ask the questions before the plan. `deeper` = the second round, after the first answers."""
     run.emit("thinking", step=1, phase="questions")
     await choose_skill(ctx, models, conversation_id, run, task)
-    limit = MAX_QUESTIONS if deeper else MAX_QUESTIONS - 1  # the first round keeps a place for the language
+    known_lang = task.get("language") or _known_language(ctx, conversation_id, task["request"])
+    if known_lang:
+        task["language"] = known_lang
+    need_lang_q = not deeper and not known_lang
+    limit = MAX_QUESTIONS - 1 if need_lang_q else MAX_QUESTIONS  # reserve one slot only when language is unknown
     system = QUESTIONS.format(max_questions=limit, honesty=HONESTY, memory=_memory(ctx),
                               place=_place(ctx, chat_id))
     task.setdefault("before", _named(ctx, task["request"]))  # the critic compares the result with it
@@ -1125,8 +1170,8 @@ async def questions(ctx: AppContext, models: Models, conversation_id: str, chat_
     else:
         system += _skill_block(ctx, task, "planner")
     user += f"\n\nThe conversation so far:\n{_recent(ctx, conversation_id)}"
-    value = await models.client("planner").generate_json(
-        [ChatMessage("system", system), ChatMessage("user", user)], schema=QUESTIONS_SCHEMA)
+    msgs = _with_reminder([ChatMessage("system", system), ChatMessage("user", user)], "", _custom_prompt(ctx))
+    value = await models.client("planner").generate_json(msgs, schema=QUESTIONS_SCHEMA)
     remember(ctx, run, conversation_id, value.get("remember"))
     found: list[dict[str, Any]] = []
     for raw in value.get("questions") or []:
@@ -1145,8 +1190,8 @@ async def questions(ctx: AppContext, models: Models, conversation_id: str, chat_
         default = raw.get("default") if isinstance(raw.get("default"), int) else 0
         found.append({"id": f"q{len(found) + 1}", "text": text, "options": options,
                       "default": default if 0 <= default < len(options) else 0})
-    found = found[:limit] if deeper else [*found[:limit], language_question(task["request"])]
-    if deeper and not found:  # nothing more to ask: straight to the plan
+    found = [*found[:limit], language_question(task["request"])] if need_lang_q else found[:limit]
+    if not found:  # no clarifying questions needed (all preferences known or goal is unambiguous) -> straight to plan
         await plan(ctx, models, conversation_id, chat_id, run, task)
         return
     task.update(phase="questions", questions=found, answers={})
@@ -1162,8 +1207,9 @@ async def plan(ctx: AppContext, models: Models, conversation_id: str, chat_id: s
     run.emit("thinking", step=1, phase="plan")
     await choose_skill(ctx, models, conversation_id, run, task)
     if not task.get("language"):
+        known = _known_language(ctx, conversation_id, task["request"])
         default = language_question(task["request"])["options"][0]
-        task["language"] = task.get("answers", {}).get("language") or default
+        task["language"] = task.get("answers", {}).get("language") or known or default
     system = PLAN.format(honesty=HONESTY, memory=_memory(ctx), place=_place(ctx, chat_id), app_map=APP_MAP_SHORT) + \
         _skill_block(ctx, task, "planner")
     task.setdefault("before", _named(ctx, task["request"]))
@@ -1177,8 +1223,8 @@ async def plan(ctx: AppContext, models: Models, conversation_id: str, chat_id: s
     if words:
         parts.append(f"The user's words now:\n{words}")
     parts.append(f"The conversation so far:\n{_recent(ctx, conversation_id, 3000)}")
-    value = await models.client("planner").generate_json(
-        [ChatMessage("system", system), ChatMessage("user", "\n\n".join(parts))], schema=PLAN_SCHEMA)
+    msgs = _with_reminder([ChatMessage("system", system), ChatMessage("user", "\n\n".join(parts))], "", _custom_prompt(ctx))
+    value = await models.client("planner").generate_json(msgs, schema=PLAN_SCHEMA)
     remember(ctx, run, conversation_id, value.get("remember"))
     models.note_spent(task)
     if value.get("approved") and task.get("items") and words:
@@ -1209,8 +1255,9 @@ async def fold(ctx: AppContext, models: Models, conversation_id: str, run: Run, 
     for message in _inbox(ctx, conversation_id, task):
         task["seen"] = message["id"]
         value = await models.client("small").generate_json(
-            [ChatMessage("system", FOLD),
-             ChatMessage("user", f"{pinned(task, current)}\n\nThe user's message:\n{assistant_files.text_for_work(message)}")],
+            _with_reminder([ChatMessage("system", FOLD),
+                            ChatMessage("user", f"{pinned(task, current)}\n\nThe user's message:\n{assistant_files.text_for_work(message)}")],
+                           "", _custom_prompt(ctx)),
             schema=FOLD_SCHEMA)
         remember(ctx, run, conversation_id, value.get("remember"))
         question = str(value.get("ask") or "").strip()
@@ -1480,7 +1527,7 @@ async def _sweep_loop(ctx: AppContext, models: Models, conversation_id: str, cha
             run.emit("thinking", step=step + 1, phase="work", item=item["id"])
             try:
                 value = await llm.generate_json(
-                    _with_reminder([ChatMessage("system", system), *steps], reminder), schema=WRITER_SCHEMA)
+                    _with_reminder([ChatMessage("system", system), *steps], reminder, _custom_prompt(ctx)), schema=WRITER_SCHEMA)
             except StructuredOutputError as exc:
                 nudges += 1
                 if nudges >= BATCH_NUDGES:
@@ -1562,7 +1609,7 @@ async def _writer_loop(ctx: AppContext, models: Models, conversation_id: str, ch
         await fold(ctx, models, conversation_id, run, task, item["id"])
         run.emit("thinking", step=step + 1, phase="work", item=item["id"])
         try:
-            value = await llm.generate_json(_with_reminder([ChatMessage("system", system), *steps], reminder),
+            value = await llm.generate_json(_with_reminder([ChatMessage("system", system), *steps], reminder, _custom_prompt(ctx)),
                                             schema=WRITER_SCHEMA)
         except StructuredOutputError as exc:
             # One bad answer must not end the whole work: it counts as a failed step of this item.
@@ -1823,7 +1870,7 @@ async def _critic(ctx: AppContext, models: Models, conversation_id: str, chat_id
     llm = models.client("critic")
     for step in range(models.settings["max_steps"]):
         run.emit("thinking", step=step + 1, phase="critic")
-        value = await llm.generate_json(_with_reminder([ChatMessage("system", system), *steps], reminder),
+        value = await llm.generate_json(_with_reminder([ChatMessage("system", system), *steps], reminder, _custom_prompt(ctx)),
                                         schema=CRITIC_SCHEMA)
         actions = _actions(value)
         answered = [c for c in value.get("checks") or [] if isinstance(c, dict)]
@@ -1913,7 +1960,8 @@ async def report(ctx: AppContext, models: Models, conversation_id: str, run: Run
     if task.get("open_issues"):
         parts.append(f"The critic still does not accept:\n{_issues_text(task['open_issues'])}")
     value = await models.client("small").generate_json(
-        [ChatMessage("system", REPORT), ChatMessage("user", "\n\n".join(parts))], schema=REPORT_SCHEMA)
+        _with_reminder([ChatMessage("system", REPORT), ChatMessage("user", "\n\n".join(parts))], "", _custom_prompt(ctx)),
+        schema=REPORT_SCHEMA)
     task["phase"] = "done"
     models.note_spent(task)
     counts = "\n".join(sweep_line(item) for item in task.get("items", []) if item.get("sweep"))

@@ -119,6 +119,18 @@ def test_the_list_keeps_the_row_when_the_real_message_replaces_the_temporary_one
     assert "stickTo=${" in source("main.js")
 
 
+def test_prepending_older_messages_compensates_scroll_even_during_user_scroll() -> None:
+    lst = source("components/VirtualList.js")
+    assert "prevFirstKey" in lst and "const prepended = prevFirstIdx > 0" in lst
+    # Prepend branch must run before the userScrolling()/editingInline early return.
+    assert lst.index("else if (prepended && !stuck.current)") < lst.index("else if ((userScrolling() || editingInline)")
+    assert "setViewportBoth({ top: target, height: el.clientHeight })" in lst
+    chat = source("core/chat.js")
+    load_older = chat[chat.index("loadOlder: useCallback"):chat.index("// replyRole:")]
+    assert "chatRef.current !== reqChat" in load_older
+    assert "setTimeout(" in load_older and "loadingOlder.current = false" in load_older
+
+
 def test_the_temporary_message_has_no_actions_that_reach_the_server() -> None:
     msg = source("components/Message.js")
     for needle in ("canRegenerate = isLast && !busy && !pending", "disabled=${busy || pending}",

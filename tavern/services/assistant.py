@@ -13,7 +13,9 @@ model}} ("" = as the assistant), critic (on for big work), critic_rounds (1..5),
 "minimal": what the window shows while it works), auto (true: the «Разрешить?» questions for its own actions
 are not asked; the copy before risky actions, undo and the closed routes stay), web (default true: the internet
 tools web_search / read_page / install_skill; search words and addresses go out to the sites), web_engine
-("duckduckgo" | "searxng") and web_url (the address of the person's own SearXNG, may be on their network). Requests are spent as purpose "assistant"; the
+("duckduckgo" | "searxng") and web_url (the address of the person's own SearXNG, may be on their network).
+custom_prompt (persistent text injected into every assistant request context, separate from skills).
+Requests are spent as purpose "assistant"; the
 global limits apply too. Runs go through ctx.runs under "assistant:<conversation id>" (events:
 start, thinking, message, action, task, confirm, confirmed, done | stopped | error), so
 /runs/{id}/events follows them.
@@ -40,6 +42,8 @@ KEY = "assistant"
 PURPOSE = "assistant"
 RUN_PREFIX = "assistant:"
 MAX_TEXT = 20_000  # one message from the user
+MAX_CUSTOM_PROMPT = 20_000  # persistent text injected into every assistant request
+DEFAULT_LANG_PREFIX = "Язык содержимого по умолчанию: "
 STEP_LIMIT_MARK = "предел на одну просьбу"  # the engine's note when a short request ran out of steps
 MAX_FACT = 300  # one line of «Что я о вас знаю»
 ROLES = ("planner", "writer", "critic", "small")
@@ -53,7 +57,7 @@ def defaults() -> dict[str, Any]:
     return {"source": "", "max_steps": 12, "day": 0.0, "month": 0.0, "read_messages": 50,
             "roles": {role: {"source": "", "model": ""} for role in ROLES},
             "critic": True, "critic_rounds": 2, "progress": "full", "auto": False,
-            "web": True, "web_engine": "duckduckgo", "web_url": ""}
+            "web": True, "web_engine": "duckduckgo", "web_url": "", "custom_prompt": ""}
 
 
 def _source(value: Any, label: str) -> str:
@@ -112,6 +116,12 @@ def check(raw: Any) -> dict[str, Any]:
         raise AppError("web_engine must be duckduckgo or searxng")
     clean["web_engine"] = raw.get("web_engine", "duckduckgo")
     clean["web_url"] = web_access.check_search_address(raw.get("web_url", ""))
+    custom_prompt = raw.get("custom_prompt", "")
+    if not isinstance(custom_prompt, str):
+        raise AppError("custom_prompt must be text")
+    if len(custom_prompt) > MAX_CUSTOM_PROMPT:
+        raise AppError(f"custom_prompt: at most {MAX_CUSTOM_PROMPT} characters")
+    clean["custom_prompt"] = custom_prompt.strip()
     return clean
 
 
@@ -321,8 +331,9 @@ def start(ctx: AppContext, conversation_id: str, text: Any = "", chat_id: Any = 
                 chosen[question["id"]] = question["options"][question.get("default", 0)]
                 left_to_taste.add(question["id"])
         task["answers"] = chosen
-        if "language" in chosen:  # the second round of questions has no language question
+        if "language" in chosen:  # remember the chosen content language across future requests/tasks
             task["language"] = chosen["language"]
+            _remember_default_language(ctx, chosen["language"], conversation_id)
         text, go = _answers_text(task, chosen, left_to_taste), True
     elif go:
         if running is not None:
@@ -388,6 +399,21 @@ def drop_task(ctx: AppContext, conversation_id: str) -> None:
 
 
 # --- «Что я о вас знаю» -----------------------------------------------------------------------
+
+
+def _remember_default_language(ctx: AppContext, language: str, conversation_id: str) -> None:
+    """Persist the user's chosen content language in assistant memory (replacing any previous default line)."""
+    clean_lang = str(language or "").strip()
+    if not clean_lang or len(clean_lang) > 60:
+        return
+    text = f"{DEFAULT_LANG_PREFIX}{clean_lang}"
+    for fact in ctx.assistant_repo.memory():
+        if fact["text"].casefold().startswith(DEFAULT_LANG_PREFIX.casefold()):
+            if fact["text"] == text:
+                return
+            ctx.assistant_repo.edit_fact(fact["id"], text)
+            return
+    ctx.assistant_repo.remember(text, conversation_id)
 
 
 def _fact_text(text: Any) -> str:

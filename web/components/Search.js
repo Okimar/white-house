@@ -78,12 +78,17 @@ function Hit({ hit, onPick }) {
 
 // chatId: the open chat. Then the window starts on «Этот чат» (owner, 2026-11-22: one magnifier for both); the
 // server scope is still "chats", narrowed by `chat`.
-export function Search({ characters, chatId = null, chatTitle = "", onOpen, onClose, onError }) {
-  const [place, setPlace] = useState(() => (chatId ? "this" : (read(SCOPE_KEY, "chats") === "assistant" ? "assistant" : "chats")));
+export function Search({ characters, chatId = null, chatTitle = "", initialQuery = "", initialPlace = "", onOpen, onClose, onError }) {
+  const [place, setPlace] = useState(() => {
+    if (initialPlace && ["this", "chats", "assistant"].includes(initialPlace)) {
+      return initialPlace === "this" && !chatId ? "chats" : initialPlace;
+    }
+    return chatId ? "this" : (read(SCOPE_KEY, "chats") === "assistant" ? "assistant" : "chats");
+  });
   const scope = place === "assistant" ? "assistant" : "chats";
   const inChat = place === "this" && Boolean(chatId);
   const [mode, setMode] = useState("plain"); // plain | ask
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery || "");
   const [question, setQuestion] = useState("");
   const [filters, setFilters] = useState({ character: "", since: "", until: "", group: "" });
   const [plain, setPlain] = useState({ hits: [], more: false, loading: false, done: false, error: "" });

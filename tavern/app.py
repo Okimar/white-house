@@ -34,6 +34,7 @@ from tavern.api import assistant as assistant_api
 from tavern.api import changes as changes_api
 from tavern.api import prompts as prompts_api
 from tavern.api import static as static_api
+from tavern.api import stt as stt_api
 from tavern.api import themes as themes_api
 from tavern.api import updates as updates_api
 from tavern.context import AppContext
@@ -125,6 +126,7 @@ def api_routes() -> list[Route]:
         *regex_api.routes,
         *plugins_api.routes,
         *backups_api.routes,
+        *stt_api.routes,
         *chats_api.routes,
         # Must stay last: unknown /api paths get JSON 404 instead of falling through to static files.
         Route("/{path:path}", api_not_found, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),

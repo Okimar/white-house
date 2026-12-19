@@ -10,6 +10,7 @@
 // that mark's options (MarkMenu) above the word, inside the part of the page the keyboard leaves visible.
 import { html, useState, useRef, useEffect, useLayoutEffect } from "../vendor/preact-htm.mjs";
 import { api } from "../core/api.js";
+import { notify } from "../core/notify.js";
 import { usePluginUi, setComposerBridge, resolve, pluginSummary } from "../core/plugins.js";
 import { applyEdits, markAt, segments, spellingHint } from "../core/textMarks.js";
 import { holdTouch, placeList, visibleArea } from "../core/popup.js";
@@ -82,9 +83,18 @@ export function Composer({ running, disabled, onSend, onStop, onError, rows = 2,
   const [text, setText] = useState("");
   const [images, setImages] = useState([]); // picture names in the library
   const [uploading, setUploading] = useState(false);
+  const [sttSettings, setSttSettings] = useState({ provider: "off", language: "" });
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const recorderRef = useRef(null); // MediaRecorder or SpeechRecognition
+  const streamRef = useRef(null);   // MediaStream for cleanup
+  const chunksRef = useRef([]);
   const box = useRef(null);
   const picker = useRef(null);
   const textRef = useRef("");
+  const submitRef = useRef(null);
+  const busySendRef = useRef(false);
+  const [sendingPrep, setSendingPrep] = useState(false);
   const wantCaret = useRef(null); // where the caret goes after a plugin edited the text
   const [openChip, setOpenChip] = useState(null);
   const layer = useRef(null); // the marks layer over the textarea
@@ -141,8 +151,7 @@ export function Composer({ running, disabled, onSend, onStop, onError, rows = 2,
     setOpenMark(i >= 0 ? { owner: marks[i].owner, start: marks[i].start, end: marks[i].end } : null);
   };
 
-  // Plugin helpers (spelling and the like) read and edit the typed text through this bridge.
-  // Telling them about a change is fire-and-forget: sending never waits for them.
+  // Plugin helpers (spelling, enhancer, etc.) read, edit, and optionally submit the typed text through this bridge.
   useEffect(() => {
     setComposerBridge({
       text: () => textRef.current,
@@ -155,9 +164,120 @@ export function Composer({ running, disabled, onSend, onStop, onError, rows = 2,
         setText(done.text);
         return true;
       },
+      submit: () => { if (submitRef.current) return submitRef.current(); return false; },
     });
     return () => setComposerBridge(null);
   }, []);
+
+  // Load STT config (provider: off | browser | openai) and clean up any active mic on unmount.
+  useEffect(() => {
+    api.get("/stt/settings").then(setSttSettings).catch(() => {});
+    return () => {
+      try { recorderRef.current?.stop?.(); } catch {}
+      if (streamRef.current) {
+        for (const tr of streamRef.current.getTracks()) tr.stop();
+        streamRef.current = null;
+      }
+    };
+  }, []);
+
+  const insertDictation = (spoken) => {
+    const clean = String(spoken || "").trim();
+    if (!clean) return;
+    setText((prev) => {
+      const sep = prev && !/[\s\n]$/.test(prev) ? " " : "";
+      return prev + sep + clean;
+    });
+  };
+
+  const stopTracks = () => {
+    if (streamRef.current) {
+      for (const tr of streamRef.current.getTracks()) tr.stop();
+      streamRef.current = null;
+    }
+  };
+
+  const toggleDictation = async () => {
+    if (transcribing) return;
+    if (recording) {
+      try { recorderRef.current?.stop?.(); } catch {}
+      setRecording(false);
+      return;
+    }
+    let cfg = sttSettings;
+    try { cfg = await api.get("/stt/settings"); setSttSettings(cfg); } catch {}
+    if (!cfg || cfg.provider === "off") {
+      notify("Настройте голосовой ввод в Настройках → Подключения → Распознавание речи", "info");
+      return;
+    }
+    if (cfg.provider === "browser") {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        if (onError) onError("Ваш браузер не поддерживает Web Speech API. Выберите сервис STT в Настройках → Подключения.");
+        return;
+      }
+      const rec = new SR();
+      rec.lang = cfg.language || navigator.language || "ru-RU";
+      rec.continuous = true;
+      rec.interimResults = false;
+      rec.onresult = (e) => {
+        let finalChunk = "";
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          if (e.results[i].isFinal) finalChunk += e.results[i][0].transcript;
+        }
+        if (finalChunk.trim()) insertDictation(finalChunk);
+      };
+      rec.onerror = (e) => {
+        setRecording(false);
+        if (e.error !== "aborted" && onError) onError(`Ошибка диктовки: ${e.error}`);
+      };
+      rec.onend = () => { setRecording(false); recorderRef.current = null; };
+      recorderRef.current = rec;
+      setRecording(true);
+      try { rec.start(); } catch (err) { setRecording(false); if (onError) onError(err.message); }
+      return;
+    }
+    // OpenAI-compatible STT backend proxy
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      if (onError) onError("Запись с микрофона недоступна в этом браузере (требуется HTTPS или localhost).");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+      chunksRef.current = [];
+      const rec = new MediaRecorder(stream);
+      rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data); };
+      rec.onstop = async () => {
+        setRecording(false);
+        recorderRef.current = null;
+        const mime = rec.mimeType || "audio/webm";
+        const ext = mime.includes("ogg") ? "ogg" : mime.includes("mp4") ? "m4a" : mime.includes("wav") ? "wav" : "webm";
+        const blob = new Blob(chunksRef.current, { type: mime });
+        chunksRef.current = [];
+        stopTracks();
+        if (!blob.size) return;
+        setTranscribing(true);
+        try {
+          const langQ = cfg.language ? `&language=${encodeURIComponent(cfg.language)}` : "";
+          const res = await api.postBinary(`/stt/transcribe?name=recording.${ext}${langQ}`, blob, mime);
+          if (res.text) insertDictation(res.text);
+          else notify("Речь не распознана", "info");
+        } catch (err) {
+          if (onError) onError(err.message);
+        } finally {
+          setTranscribing(false);
+        }
+      };
+      recorderRef.current = rec;
+      setRecording(true);
+      rec.start();
+    } catch (err) {
+      stopTracks();
+      setRecording(false);
+      if (onError) onError(`Нет доступа к микрофону: ${err.message || err}`);
+    }
+  };
   useEffect(() => {
     if (wantCaret.current !== null && box.current) {
       const at = Math.min(wantCaret.current, text.length);
@@ -208,8 +328,26 @@ export function Composer({ running, disabled, onSend, onStop, onError, rows = 2,
   useEffect(() => () => measurer.current && measurer.current.remove(), []);
 
   const submit = async () => {
-    const value = text.trim();
-    if ((!value && !images.length) || running || disabled || uploading) return;
+    const value = textRef.current.trim();
+    if ((!value && !images.length) || running || disabled || uploading || busySendRef.current) return;
+    if (recording) { try { recorderRef.current?.stop?.(); } catch {} setRecording(false); }
+    const helpers = plugins.composerHelpers.filter((h) => typeof h.beforeSend === "function");
+    if (helpers.length && value) {
+      busySendRef.current = true;
+      setSendingPrep(true);
+      try {
+        for (const h of helpers) {
+          const ok = await h.beforeSend(value);
+          if (ok === false) return;
+        }
+      } catch (err) {
+        if (onError) onError(err.message || String(err));
+        return;
+      } finally {
+        busySendRef.current = false;
+        setSendingPrep(false);
+      }
+    }
     const pictures = images;
     setHintOff(true);
     setText("");
@@ -222,6 +360,7 @@ export function Composer({ running, disabled, onSend, onStop, onError, rows = 2,
     }
     if (box.current) box.current.focus({ preventScroll: true });
   };
+  submitRef.current = submit;
 
   const attach = async (files) => {
     const allImages = [...files].filter((f) => f.type.startsWith("image/"));
@@ -293,42 +432,57 @@ export function Composer({ running, disabled, onSend, onStop, onError, rows = 2,
           ${x.view.undo && html`<button type="button" class="composer-helper-undo"
             onClick=${() => x.view.undo.onClick()}>${x.view.undo.label}</button>`}
         </div>`)}
-      <div class="composer-field" data-slot="composer-field">
-      <textarea ref=${box} rows=${rows} value=${text} placeholder="Напишите сообщение…" data-slot="composer-input"
-        aria-label="Сообщение" aria-description="Enter — отправить, Shift+Enter — перенос строки (на телефоне Enter — перенос)" disabled=${disabled} onInput=${(e) => setText(e.target.value)}
-        onKeyDown=${onKeyDown} onPaste=${onPaste} onClick=${onTap} onScroll=${() => sync.current()}></textarea>
-      <div ref=${layer} class="composer-marks" data-slot="composer-marks" aria-hidden="true"
-        hidden=${!marks.length}><div ref=${layerText} class="composer-marks-text">${marks.length > 0
-          && segments(text, marks).map((s, i) => (s.mark < 0 ? s.text : html`<span key=${i} class="composer-mark"
-            data-mark=${s.mark} data-kind=${marks[s.mark].kind || "spelling"}>${s.text}</span>`))}</div></div>
-      ${/* «Отправить» / «Стоп»: a see-through icon inside the field, at its right bottom corner (both modes) */ ""}
-      ${running
-        ? html`<button type="button" class="danger" data-slot="stop-button" aria-label="Остановить генерацию ответа" title="Остановить генерацию ответа" onClick=${onStop}>
-            <${Icon} name="square" /> Стоп</button>`
-        : html`<button type="submit" class="primary" data-slot="send-button" aria-label="Отправить сообщение" title="Отправить сообщение (Ctrl+Enter; с клавиатурой компьютера и просто Enter)"
-            disabled=${disabled || uploading || (!text.trim() && !images.length)}>
-            <${Icon} name="send-horizontal" /> Отправить</button>`}
-      </div>
-      ${shownMark && html`<${MarkMenu} key=${shownMark.owner + ":" + shownMark.start} mark=${shownMark}
-        layer=${layer.current} onClose=${() => setOpenMark(null)} />`}
-      <div class="composer-tools">
-        <${IconButton} icon=${uploading ? "loader-circle" : "paperclip"} class="attach" data-slot="attach-button"
-          label=${uploading ? "Загрузка изображения…" : "Прикрепить изображение"}
-          title="Прикрепить изображение (до 8 шт.)"
-          disabled=${disabled || uploading || images.length >= MAX_IMAGES}
-          onClick=${() => picker.current && picker.current.click()} />
-        ${plugins.composerButtons.filter((b) => resolve(b.show) !== false).map((b, i) => html`<button key=${b.owner + i}
-          type="button" class="attach icon-btn" data-slot="composer-plugin-button" data-plugin=${b.owner}
-          title=${resolve(b.title)} aria-label=${resolve(b.title)}
-          disabled=${disabled || running} onClick=${() => b.onClick()}>${resolve(b.icon)}</button>`)}
-        ${compHints.map((h) => html`<button key=${"hint-" + h.id} type="button" class="attach icon-btn plugin-off"
-          data-slot="composer-plugin-hint" data-plugin=${h.id}
-          title=${h.label + " (выключено — нажмите, чтобы включить)"}
-          aria-label=${h.label + " (включить дополнение)"}
-          disabled=${disabled || running} onClick=${() => onEnableHint(h)}>${h.icon}</button>`)}
-        <input ref=${picker} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden
-          onChange=${(e) => { attach(e.target.files); e.target.value = ""; }} />
-      </div>
+      ${(() => {
+        const sendButtons = plugins.composerButtons.filter((b) => b.place === "send" && resolve(b.show) !== false);
+        const toolButtons = plugins.composerButtons.filter((b) => b.place !== "send" && resolve(b.show) !== false);
+        return html`
+          <div class=${"composer-field" + (sendButtons.length && !running ? " has-send-plugin" : "")} data-slot="composer-field">
+            <textarea ref=${box} rows=${rows} value=${text} placeholder="Напишите сообщение…" data-slot="composer-input"
+              aria-label="Сообщение" aria-description="Enter — отправить, Shift+Enter — перенос строки (на телефоне Enter — перенос)" disabled=${disabled || sendingPrep} onInput=${(e) => setText(e.target.value)}
+              onKeyDown=${onKeyDown} onPaste=${onPaste} onClick=${onTap} onScroll=${() => sync.current()}></textarea>
+            <div ref=${layer} class="composer-marks" data-slot="composer-marks" aria-hidden="true"
+              hidden=${!marks.length}><div ref=${layerText} class="composer-marks-text">${marks.length > 0
+                && segments(text, marks).map((s, i) => (s.mark < 0 ? s.text : html`<span key=${i} class="composer-mark"
+                  data-mark=${s.mark} data-kind=${marks[s.mark].kind || "spelling"}>${s.text}</span>`))}</div></div>
+            ${!running && sendButtons.map((b, i) => html`<button key=${b.owner + i}
+              type="button" class="composer-send-plugin icon-btn" data-slot="composer-send-plugin" data-plugin=${b.owner}
+              title=${resolve(b.title)} aria-label=${resolve(b.title)}
+              disabled=${disabled || uploading || sendingPrep || !text.trim()} onClick=${() => b.onClick()}>${resolve(b.icon)}</button>`)}
+            ${running
+              ? html`<button type="button" class="danger" data-slot="stop-button" aria-label="Остановить генерацию ответа" title="Остановить генерацию ответа" onClick=${onStop}>
+                  <${Icon} name="square" /> Стоп</button>`
+              : html`<button type="submit" class="primary" data-slot="send-button" aria-label="Отправить сообщение" title="Отправить сообщение (Ctrl+Enter; с клавиатурой компьютера и просто Enter)"
+                  disabled=${disabled || uploading || sendingPrep || (!text.trim() && !images.length)}>
+                  <${Icon} name=${sendingPrep ? "loader-circle" : "send-horizontal"} /> Отправить</button>`}
+          </div>
+          ${shownMark && html`<${MarkMenu} key=${shownMark.owner + ":" + shownMark.start} mark=${shownMark}
+            layer=${layer.current} onClose=${() => setOpenMark(null)} />`}
+          <div class="composer-tools">
+            <${IconButton} icon=${uploading ? "loader-circle" : "paperclip"} class="attach" data-slot="attach-button"
+              label=${uploading ? "Загрузка изображения…" : "Прикрепить изображение"}
+              title="Прикрепить изображение (до 8 шт.)"
+              disabled=${disabled || uploading || images.length >= MAX_IMAGES}
+              onClick=${() => picker.current && picker.current.click()} />
+            <${IconButton} icon=${transcribing ? "loader-circle" : recording ? "mic-off" : "mic"}
+              class=${"attach composer-mic" + (recording ? " recording" : "")} data-slot="mic-button"
+              aria-pressed=${recording}
+              label=${transcribing ? "Распознавание речи…" : recording ? "Остановить диктовку" : "Диктовка голосом"}
+              title=${transcribing ? "Распознавание речи…" : recording ? "Нажмите, чтобы остановить запись" : "Надиктовать сообщение голосом"}
+              disabled=${disabled || transcribing}
+              onClick=${toggleDictation} />
+            ${toolButtons.map((b, i) => html`<button key=${b.owner + i}
+              type="button" class="attach icon-btn" data-slot="composer-plugin-button" data-plugin=${b.owner}
+              title=${resolve(b.title)} aria-label=${resolve(b.title)}
+              disabled=${disabled || running} onClick=${() => b.onClick()}>${resolve(b.icon)}</button>`)}
+            ${compHints.map((h) => html`<button key=${"hint-" + h.id} type="button" class="attach icon-btn plugin-off"
+              data-slot="composer-plugin-hint" data-plugin=${h.id}
+              title=${h.label + " (выключено — нажмите, чтобы включить)"}
+              aria-label=${h.label + " (включить дополнение)"}
+              disabled=${disabled || running} onClick=${() => onEnableHint(h)}>${h.icon}</button>`)}
+            <input ref=${picker} type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden
+              onChange=${(e) => { attach(e.target.files); e.target.value = ""; }} />
+          </div>`;
+      })()}
     </form>
   `;
 }

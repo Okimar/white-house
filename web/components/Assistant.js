@@ -22,6 +22,7 @@ import { usePluginUi } from "../core/plugins.js";
 
 const POS_KEY = "tavern.assistant.pos";
 const CHAT_KEY = "tavern.assistant.chat";
+const WIDE_KEY = "tavern.assistant.wide";
 const ROLE_LABELS = [
   ["planner", "Думает и планирует", "вопросы и план"],
   ["writer", "Пишет", "делает пункты плана"],
@@ -57,7 +58,7 @@ function ago(iso) {
 
 // The list of conversations: newest first, a search by name, a row per conversation with its time, the
 // «работает» mark, rename and delete. Only the first rows are drawn; «Показать ещё» adds more.
-function ConversationList({ chats, current, onPick, onNew, onRename, onDelete, onImport }) {
+function ConversationList({ chats, current, onPick, onNew, onRename, onDelete, onImport, onBack }) {
   const [query, setQuery] = useState("");
   const [shown, setShown] = useState(SHOWN_STEP);
   const searchInput = useRef(null);
@@ -66,10 +67,15 @@ function ConversationList({ chats, current, onPick, onNew, onRename, onDelete, o
   const found = needle ? chats.filter((c) => (c.title || "Без названия").toLowerCase().includes(needle)) : chats;
   const sorted = [...found].sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0));
   return html`<div class="assistant-convs" data-slot="assistant-convs" role="region" aria-label="Список бесед">
-    <div class="assistant-convs-top">
-      <input ref=${searchInput} type="search" value=${query} placeholder="Найти беседу" aria-label="Найти беседу"
-        onInput=${(e) => { setQuery(e.target.value); setShown(SHOWN_STEP); }} />
+    <div class="assistant-subhead">
+      <button type="button" class="assistant-back-btn" onClick=${onBack}><${Icon} name="chevron-left" /> К беседе</button>
+      <strong>Беседы (${chats.length})</strong>
+      <span class="spacer"></span>
       <button type="button" class="primary" onClick=${onNew}><${Icon} name="plus" /> Новая</button>
+    </div>
+    <div class="assistant-convs-top">
+      <input ref=${searchInput} type="search" value=${query} placeholder="Найти беседу…" aria-label="Найти беседу"
+        onInput=${(e) => { setQuery(e.target.value); setShown(SHOWN_STEP); }} />
     </div>
     <div class="assistant-conv-rows" role="list" aria-label="Беседы помощника">
       ${sorted.slice(0, shown).map((c) => html`<div key=${c.id} role="listitem"
@@ -169,10 +175,13 @@ function Memory({ memory, onChange, onError }) {
   </div>`;
 }
 
-function AssistantSettings({ overview, onSaved, onMemory, onOpenSkills, onError }) {
+function AssistantSettings({ overview, onSaved, onMemory, onOpenSkills, onBack, onError }) {
   const s = overview.settings;
   const cur = overview.money.currency.code || "$";
   const [models, setModels] = useState([]);
+  const [customText, setCustomText] = useState(s.custom_prompt || "");
+  const [savingCustom, setSavingCustom] = useState(false);
+  useEffect(() => { setCustomText(s.custom_prompt || ""); }, [s.custom_prompt]);
   useEffect(() => {
     // Model names the connections offer, as hints for the roles' model fields.
     const ids = overview.sources.filter((o) => o.id.startsWith("connection:")).map((o) => o.id.slice(11));
@@ -182,68 +191,148 @@ function AssistantSettings({ overview, onSaved, onMemory, onOpenSkills, onError 
   const save = async (changes) => {
     try { onSaved(await api.put("/assistant/settings", { ...s, ...changes })); } catch (e) { onError(e.message); }
   };
+  const saveCustomPrompt = async () => {
+    setSavingCustom(true);
+    try {
+      onSaved(await api.put("/assistant/settings", { ...s, custom_prompt: customText }));
+      notify("Постоянная инъекция сохранена", "ok");
+    } catch (e) {
+      onError(e.message);
+    } finally {
+      setSavingCustom(false);
+    }
+  };
+  const customDirty = customText.trim() !== (s.custom_prompt || "").trim();
   const number = (key) => (e) => { const v = Number(e.target.value); if (v !== s[key] && v >= 0) save({ [key]: v }); };
   const role = (name, changes) => save({ roles: { ...s.roles, [name]: { ...s.roles[name], ...changes } } });
-  return html`<div class="assistant-settings" data-slot="assistant-settings">
-    <label>Модель помощника<br /><${Select} value=${s.source} onChange=${(e) => save({ source: e.target.value })}>
-      ${overview.sources.map((o) => html`<option key=${o.id} value=${o.id}>${o.label}</option>`)}
-    </${Select}></label>
-    <details>
-      <summary>Модели для большой работы</summary>
-      <p class="hint">Пусто — модель помощника.</p>
-      ${ROLE_LABELS.map(([name, label, hint]) => html`<div class="assistant-role" key=${name}>
-        <span><strong>${label}</strong><br /><small class="muted">${hint}</small></span>
-        <${Select} aria-label=${label + ": подключение"} value=${s.roles[name].source}
-          onChange=${(e) => role(name, { source: e.target.value })}>
-          ${overview.sources.map((o) => html`<option key=${o.id} value=${o.id}>${o.id ? o.label : "Как у помощника"}</option>`)}
-        </${Select}>
-        <${Suggest} options=${models} aria-label=${label + ": модель"} placeholder="как у подключения"
-          value=${s.roles[name].model} onChange=${(e) => role(name, { model: e.target.value.trim() })} />
-      </div>`)}
-    </details>
-    <div class="row">
-      <label><input type="checkbox" checked=${s.critic} onChange=${(e) => save({ critic: e.target.checked })} />
-        Проверять результат критиком</label>
-      <label>Сколько раз проверять<br /><input type="number" min="1" max="5" value=${s.critic_rounds}
-        disabled=${!s.critic} onChange=${number("critic_rounds")} /></label>
+  return html`<div class="assistant-settings" data-slot="assistant-settings" role="region" aria-label="Настройки помощника">
+    <div class="assistant-subhead">
+      <button type="button" class="assistant-back-btn" onClick=${onBack}><${Icon} name="chevron-left" /> К беседе</button>
+      <strong>Настройки помощника</strong>
+      <span class="spacer"></span>
+      <button type="button" class="link assistant-skills-link" onClick=${() => onOpenSkills(null)}>
+        <${Icon} name="book-open" /> Инструкции
+      </button>
     </div>
-    <label class="assistant-auto"><input type="checkbox" checked=${Boolean(s.auto)} onChange=${(e) => save({ auto: e.target.checked })} />
-      Режим авто: не спрашивать разрешения</label>
-    <p class="hint">Включено: помощник сам удаляет и меняет, не спрашивая «Разрешить?». Остаются «Отменить» у каждого
-      изменения и копия данных перед рискованным действием (если копии у вас включены). Ключи, восстановление копии и
-      установка дополнений для него по-прежнему закрыты.</p>
-    <label class="assistant-web"><input type="checkbox" checked=${s.web !== false} onChange=${(e) => save({ web: e.target.checked })} />
-      Интернет для помощника</label>
-    <p class="hint">Включено: помощник может искать в интернете и читать страницы, а ещё скачивать инструкции по ссылке
-      (это он делает только с вашего «Разрешить», кроме режима авто). Слова поиска уходят поисковому сервису, адреса страниц —
-      этим сайтам; больше ничего из приложения наружу не отправляется. Адреса вашей сети и этого устройства для него закрыты.</p>
-    ${s.web !== false && html`<div class="row">
-      <label>Поиск<br /><${Select} value=${s.web_engine || "duckduckgo"} onChange=${(e) => save({ web_engine: e.target.value })}>
-        <option value="duckduckgo">DuckDuckGo (без ключа)</option>
-        <option value="searxng">Свой SearXNG</option>
-      </${Select}></label>
-      ${s.web_engine === "searxng" && html`<label>Адрес SearXNG<br /><input defaultValue=${s.web_url || ""}
-        placeholder="http://192.168.1.5:8080" onChange=${(e) => save({ web_url: e.target.value.trim() })} /></label>`}
-    </div>`}
-    <label>Ход работы<br /><${Select} value=${s.progress} onChange=${(e) => save({ progress: e.target.value })}>
-      <option value="full">Показывать всё</option>
-      <option value="minimal">Только короткие строки</option>
-    </${Select}></label>
-    <div class="row">
-      <label>Шагов на одну просьбу<br /><input type="number" min="1" max="50" value=${s.max_steps}
-        onChange=${number("max_steps")} /></label>
-      <label>Сколько сообщений читать<br /><input type="number" min="0" value=${s.read_messages}
-        onChange=${number("read_messages")} /></label>
+
+    <div class="assistant-settings-scroll">
+      <section class="assistant-set-card">
+        <h4 class="assistant-set-title">Модель и роли</h4>
+        <label class="assistant-field">
+          <span>Основная модель помощника</span>
+          <${Select} value=${s.source} onChange=${(e) => save({ source: e.target.value })}>
+            ${overview.sources.map((o) => html`<option key=${o.id} value=${o.id}>${o.label}</option>`)}
+          </${Select}>
+        </label>
+        <details class="assistant-set-details">
+          <summary>Отдельные модели для большой работы</summary>
+          <p class="hint">Оставьте пустым — будет использоваться основная модель помощника.</p>
+          ${ROLE_LABELS.map(([name, label, hint]) => html`<div class="assistant-role" key=${name}>
+            <span><strong>${label}</strong> <small class="muted">— ${hint}</small></span>
+            <${Select} aria-label=${label + ": подключение"} value=${s.roles[name].source}
+              onChange=${(e) => role(name, { source: e.target.value })}>
+              ${overview.sources.map((o) => html`<option key=${o.id} value=${o.id}>${o.id ? o.label : "Как у помощника"}</option>`)}
+            </${Select}>
+            <${Suggest} options=${models} aria-label=${label + ": модель"} placeholder="как у подключения"
+              value=${s.roles[name].model} onChange=${(e) => role(name, { model: e.target.value.trim() })} />
+          </div>`)}
+        </details>
+      </section>
+
+      <section class="assistant-set-card">
+        <h4 class="assistant-set-title">Постоянная инъекция</h4>
+        <p class="hint">Этот текст автоматически добавляется в конец истории каждого запроса помощника — отдельно от инструкций (скиллов) и памяти предпочтений.</p>
+        <textarea class="assistant-custom-prompt" data-slot="assistant-custom-prompt" rows="4"
+          aria-label="Постоянный текст для помощника"
+          placeholder="Например: Отвечай предельно кратко, без вступлений. Всегда используй русский язык."
+          value=${customText} onInput=${(e) => setCustomText(e.target.value)}></textarea>
+        <div class="row assistant-set-actions">
+          <button type="button" class="primary" disabled=${!customDirty || savingCustom} onClick=${saveCustomPrompt}>
+            ${savingCustom ? "Сохранение…" : "Сохранить"}
+          </button>
+          ${!customDirty && s.custom_prompt && html`<span class="muted">Активно (${s.custom_prompt.length} симв.)</span>`}
+        </div>
+      </section>
+
+      <section class="assistant-set-card">
+        <h4 class="assistant-set-title">Поведение и проверки</h4>
+        <div class="assistant-set-grid">
+          <label class="assistant-field">
+            <span>Ход работы</span>
+            <${Select} value=${s.progress} onChange=${(e) => save({ progress: e.target.value })}>
+              <option value="full">Показывать всё</option>
+              <option value="minimal">Только короткие строки</option>
+            </${Select}>
+          </label>
+          <label class="assistant-field">
+            <span>Шагов на просьбу</span>
+            <input type="number" min="1" max="50" value=${s.max_steps} onInput=${number("max_steps")} onChange=${number("max_steps")} />
+          </label>
+          <label class="assistant-field">
+            <span>Сообщений читать сразу</span>
+            <input type="number" min="0" value=${s.read_messages} onInput=${number("read_messages")} onChange=${number("read_messages")} />
+          </label>
+          <label class="assistant-field">
+            <span>Кругов проверки критиком</span>
+            <input type="number" min="1" max="5" value=${s.critic_rounds} disabled=${!s.critic}
+              onInput=${number("critic_rounds")} onChange=${number("critic_rounds")} />
+          </label>
+        </div>
+        <p class="hint">0 в поле сообщений — читать весь чат целиком.</p>
+        <label class="assistant-check">
+          <input type="checkbox" checked=${s.critic} onChange=${(e) => save({ critic: e.target.checked })} />
+          <span>Проверять большую работу критиком</span>
+        </label>
+        <label class="assistant-check assistant-auto">
+          <input type="checkbox" checked=${Boolean(s.auto)} onChange=${(e) => save({ auto: e.target.checked })} />
+          <span>Режим авто: не спрашивать разрешения перед действиями</span>
+        </label>
+        <p class="hint">В режиме авто удаление и правки идут без «Разрешить?», но «Отменить» и копии перед рискованными действиями остаются. Ключи, восстановление копий и переключение дополнений закрыты всегда.</p>
+      </section>
+
+      <section class="assistant-set-card">
+        <h4 class="assistant-set-title">Интернет</h4>
+        <label class="assistant-check assistant-web">
+          <input type="checkbox" checked=${s.web !== false} onChange=${(e) => save({ web: e.target.checked })} />
+          <span>Разрешить поиск и чтение страниц</span>
+        </label>
+        ${s.web !== false && html`<div class="assistant-set-grid">
+          <label class="assistant-field">
+            <span>Поисковик</span>
+            <${Select} value=${s.web_engine || "duckduckgo"} onChange=${(e) => save({ web_engine: e.target.value })}>
+              <option value="duckduckgo">DuckDuckGo (без ключа)</option>
+              <option value="searxng">Свой SearXNG</option>
+            </${Select}>
+          </label>
+          ${s.web_engine === "searxng" && html`<label class="assistant-field">
+            <span>Адрес SearXNG</span>
+            <input defaultValue=${s.web_url || ""} placeholder="http://192.168.1.5:8080"
+              onChange=${(e) => save({ web_url: e.target.value.trim() })} />
+          </label>`}
+        </div>`}
+        <p class="hint">Наружу уходят только слова поиска и адреса страниц. Локальная сеть закрыта.</p>
+      </section>
+
+      <section class="assistant-set-card">
+        <h4 class="assistant-set-title">Бюджет</h4>
+        <div class="assistant-set-grid">
+          <label class="assistant-field">
+            <span>Лимит в день, ${cur}</span>
+            <input type="number" min="0" step="any" value=${s.day} onInput=${number("day")} onChange=${number("day")} />
+          </label>
+          <label class="assistant-field">
+            <span>Лимит в месяц, ${cur}</span>
+            <input type="number" min="0" step="any" value=${s.month} onInput=${number("month")} onChange=${number("month")} />
+          </label>
+        </div>
+        <p class="hint">${`Сегодня: ${money(overview.spent?.day?.cost || 0, overview.money)} (${overview.spent?.day?.requests || 0} запр.) · ` +
+          `Месяц: ${money(overview.spent?.month?.cost || 0, overview.money)}. 0 — без лимита.`}</p>
+      </section>
+
+      <section class="assistant-set-card">
+        <${Memory} memory=${overview.memory || []} onChange=${onMemory} onError=${onError} />
+      </section>
     </div>
-    <p class="hint">Последние сообщения чата помощник читает сразу, остальное находит поиском. 0 — читать весь чат.</p>
-    <div class="row">
-      <label>Лимит в день, ${cur}<br /><input type="number" min="0" step="any" value=${s.day} onChange=${number("day")} /></label>
-      <label>Лимит в месяц, ${cur}<br /><input type="number" min="0" step="any" value=${s.month} onChange=${number("month")} /></label>
-    </div>
-    <p class="hint">${`Потрачено сегодня: ${money(overview.spent?.day?.cost || 0, overview.money)} (запросов: ${overview.spent?.day?.requests || 0}), ` +
-      `за месяц: ${money(overview.spent?.month?.cost || 0, overview.money)}. 0 — без лимита; общие лимиты тоже действуют.`}</p>
-    <${Memory} memory=${overview.memory || []} onChange=${onMemory} onError=${onError} />
-    <button class="link" onClick=${() => onOpenSkills(null)}><${Icon} name="book-open" /> Инструкции помощника</button>
   </div>`;
 }
 
@@ -404,6 +493,7 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
   const [text, setText] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [folded, setFolded] = useState(false);
+  const [wide, setWide] = useState(() => Boolean(stored(WIDE_KEY, false)));
   const [pos, setPos] = useState(stored(POS_KEY, null));
   const [loadError, setLoadError] = useState("");
   const [listOpen, setListOpen] = useState(false);
@@ -740,7 +830,12 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
     return PHASES[thinking.phase] || `Думает… шаг ${thinking.step || 1}`;
   };
 
-  const at = pos && clampPos(pos);
+  const toggleWide = () => {
+    const next = !wide;
+    setWide(next);
+    store(WIDE_KEY, next);
+  };
+  const at = !wide && pos && clampPos(pos);
   const style = at ? `left:${at.x}px;top:${at.y}px;right:auto;bottom:auto` : "";
   const chats = overview?.chats || [];
   const currentChat = chats.find((c) => c.id === convId);
@@ -749,14 +844,18 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
   const items = data ? timeline(data.messages, data.actions) : [];
   const isLoading = Boolean(convId && !data && !loadError);
   const isEmpty = !isLoading && items.length === 0 && !loadError;
-  return html`<section class=${"assistant" + (folded ? " folded" : "")} ref=${box} style=${style}
+  const subView = showSettings || listOpen;
+  return html`<section class=${"assistant" + (folded ? " folded" : "") + (wide && !folded ? " expanded" : "")} ref=${box} style=${style}
       data-slot="assistant" role="dialog" aria-label="Помощник" onClick=${handleSheetTap}>
     <div class="assistant-head" data-slot="assistant-head" onPointerDown=${drag}>
       <strong class="assistant-title"><${Icon} name="wand" /> <span class="assistant-title-text">Помощник</span></strong>
       ${!folded && html`<button class="assistant-conv-btn" aria-label="Беседы" aria-expanded=${listOpen} data-slot="assistant-conv-btn"
           onClick=${() => { setShowSettings(false); setListOpen(!listOpen); }}>
         <span>${anyRunning && !currentRunning ? html`<span class="assistant-running">● </span>` : ""}${currentTitle}</span><${Icon} name="chevron-down" /></button>
-      <${IconButton} icon="plus" label="Новая беседа" onClick=${() => { setListOpen(false); setConvId(""); }} />
+      <${IconButton} icon="plus" label="Новая беседа" onClick=${() => { setShowSettings(false); setListOpen(false); setConvId(""); }} />
+      <${IconButton} icon="settings" label=${showSettings ? "Скрыть настройки" : "Настройки помощника"}
+        class=${showSettings ? "is-active" : ""}
+        onClick=${() => { setListOpen(false); setShowSettings(!showSettings); }} />
       <${MenuButton} label="Ещё" items=${() => [
         { icon: "settings", label: showSettings ? "Скрыть настройки" : "Настройки", onClick: () => { setListOpen(false); setShowSettings(!showSettings); } },
         convId && { icon: "download", label: "Выгрузить беседу в файл", href: `/api/assistant/chats/${convId}/export` },
@@ -769,20 +868,24 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
         <span class="assistant-folded-title">${currentTitle}</span>
       </button>`}
       <span class="spacer"></span>
+      ${!folded && html`<${IconButton} class="only-wide" icon=${wide ? "minimize-2" : "maximize-2"}
+        label=${wide ? "Обычный размер окна" : "Расширить окно"} onClick=${toggleWide} />`}
       <${IconButton} icon=${folded ? "maximize-2" : "minus"} label=${folded ? "Развернуть" : "Свернуть"} onClick=${() => setFolded(!folded)} />
       <${IconButton} icon="x" label="Закрыть" onClick=${onClose} />
     </div>
     ${!folded && html`
       ${showSettings && overview && html`<${AssistantSettings} overview=${overview} onError=${onError}
+        onBack=${() => setShowSettings(false)}
         onSaved=${(s) => setOverview({ ...overview, settings: s })} onMemory=${loadOverview} onOpenSkills=${openSkill} />`}
       ${listOpen && html`<${ConversationList} chats=${chats} current=${convId} onPick=${pickChat}
+        onBack=${() => setListOpen(false)}
         onNew=${() => { setListOpen(false); setConvId(""); }} onRename=${renameChat} onDelete=${deleteChat}
         onImport=${() => importInput.current?.click()} />`}
       <input ref=${importInput} type="file" accept=".json,application/json" hidden
         onChange=${(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) importChat(f); }} />
       <input ref=${fileInput} type="file" multiple hidden
         onChange=${(e) => { const list = e.target.files; if (list.length) attachFiles(list); e.target.value = ""; }} />
-      <div class="assistant-body" data-slot="assistant-body" hidden=${listOpen}>
+      <div class="assistant-body" data-slot="assistant-body" hidden=${subView}>
         ${loadError && html`<${Pending} error=${loadError} onRetry=${() => loadChat(convId)} />`}
         ${isLoading && html`<div class="assistant-loading-box muted" role="status" aria-live="polite">
           <span class="assistant-pulse-dot" aria-hidden="true"></span> Загрузка беседы…
@@ -831,7 +934,7 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
       </div>
       ${library && html`<${LibraryPicker} taken=${files.map((f) => f.asset)} onPick=${attachPicture}
         onClose=${() => setLibrary(false)} onError=${onError} />`}
-      ${(files.length > 0 || uploading) && html`<div class="assistant-attached" data-slot="assistant-attached">
+      ${!subView && (files.length > 0 || uploading) && html`<div class="assistant-attached" data-slot="assistant-attached">
         ${files.map((f, n) => html`<span key=${n} class="assistant-file" title=${f.name}>
           <${Icon} name="paperclip" /> <span class="assistant-file-name">${f.name}</span>
           ${f.kind === "binary" && html`<small class="muted"> · прочитать не смогу</small>`}
@@ -839,7 +942,7 @@ export function Assistant({ chatId, openConv, openMsg, startText, onClose, onCha
         ${uploading && html`<span class="muted">Загрузка…</span>`}
         <small class="muted">Текст читаю целиком, до ${TEXT_LIMIT}. Картинки видят не все модели.</small>
       </div>`}
-      <form class="assistant-input" data-slot="assistant-input" onSubmit=${send}>
+      <form class="assistant-input" data-slot="assistant-input" hidden=${subView} onSubmit=${send}>
         <${IconButton} type="button" icon="paperclip" label="Приложить файл или картинку" disabled=${uploading} onClick=${attachMenu} />
         ${(pluginUi?.assistantButtons || []).filter((b) => (typeof b.show === "function" ? b.show() : b.show !== false)).map((b, i) => {
           const icon = typeof b.icon === "function" ? b.icon() : b.icon;

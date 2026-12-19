@@ -161,15 +161,17 @@ async function load(p) {
     },
     messageButton: ({ icon, title, onClick }) => add("messageButtons", { icon, title, onClick: guard(onClick) }),
     messageFooter: (fn) => add("messageFooters", { fn: guard(fn) }),
-    composerButton: ({ icon, title, onClick, show }) =>
-      add("composerButtons", { icon, title, show, onClick: guard(onClick) }),
+    composerButton: ({ icon, title, onClick, show, place }) =>
+      add("composerButtons", { icon, title, show, place, onClick: guard(onClick) }),
     assistantButton: ({ icon, title, onClick, show }) =>
       add("assistantButtons", { icon, title, show, onClick: guard(onClick) }),
-    composerHelper: ({ onText, view }) => add("composerHelpers", { onText: guard(onText || (() => {})), view: guard(view) }),
+    composerHelper: ({ onText, view, beforeSend }) =>
+      add("composerHelpers", { onText: guard(onText || (() => {})), view: guard(view || (() => null)), beforeSend }),
     composer: {
       text: () => (composerBridge ? composerBridge.text() : ""),
       caret: () => (composerBridge ? composerBridge.caret() : 0),
       replace: (edits, caret) => (composerBridge ? composerBridge.replace(edits, caret) : false),
+      submit: () => (composerBridge && composerBridge.submit ? composerBridge.submit() : false),
     },
     messageTree: (fn) => add("messageTrees", { fn: guard(fn) }),
     messageDivider: (fn) => add("messageDividers", { fn: guard(fn) }),

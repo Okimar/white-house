@@ -48,6 +48,7 @@ CLOSED_WRITES = (
      "allowing the rules that came with a card or preset is the user's own decision (they change what the model gets)"),
     (re.compile(r"^/regex/clear"), "удалить все общие правила может только человек"),
     (re.compile(r"^/skills"), "the assistant reads skills (read_skill) but never changes its own instructions"),
+    (re.compile(r"^/stt/"), "speech-to-text API key settings are closed to the assistant"),
 )
 ASK_FIRST = re.compile(r"/(delete-by-numbers)$")
 PLUGIN_ACTION = re.compile(r"^/plugins/([^/]+)/actions/([^/]+)$")
@@ -602,6 +603,117 @@ async def drive_guide(env: Env, args: dict[str, Any]) -> Outcome:
     return Outcome({"guide": guide_text(), "note": "give this text to the user word for word"})
 
 
+def _message_loc(ctx: Any, message_id: str, expected_chat_id: str = "") -> dict[str, Any]:
+    """Return {chat_id, id, depth, on_path} so the page reveals a message cleanly (loading older pages, preserving branch)."""
+    msg = ctx.chats.get_message(message_id)
+    cid = msg["chat_id"]
+    if expected_chat_id and cid != expected_chat_id:
+        raise ToolError(f"Message {message_id!r} belongs to chat {cid!r}, not {expected_chat_id!r}")
+    path = {m["id"] for m in ctx.chats.active_path(cid)}
+    return {"chat_id": cid, "id": msg["id"], "depth": msg["depth"], "on_path": msg["id"] in path}
+
+
+def _find_chat(env: Env, *, chat_id: str = "", title: str = "") -> dict[str, Any]:
+    if chat_id:
+        return env.ctx.chats.get_chat(chat_id)
+    needle = title.strip().casefold()
+    if not needle:
+        raise ToolError("Provide chat_id or title")
+    chats = env.ctx.chats.list_chats(limit=500)
+    exact = [c for c in chats if (c.get("title") or "").strip().casefold() == needle]
+    if len(exact) == 1:
+        return exact[0]
+    matches = exact or [c for c in chats if needle in (c.get("title") or "").strip().casefold()]
+    if not matches:
+        sample = ", ".join(f"«{c['title']}» ({c['id']})" for c in chats[:10])
+        raise ToolError(f"No chat matching {title!r}. Recent chats: {sample or 'none'}")
+    if len(matches) > 1:
+        listed = "; ".join(f"«{c['title']}» (id {c['id']})" for c in matches[:10])
+        # Pick the most recently updated match only if caller explicitly asks, else report candidates clearly
+        return matches[0] if (len(exact) == 0 and matches[0]["title"].casefold().startswith(needle)) else _ambiguous_chat(title, listed)
+    return matches[0]
+
+
+def _ambiguous_chat(title: str, listed: str) -> dict[str, Any]:
+    raise ToolError(f"Several chats match {title!r}: {listed}. Pass exact chat_id.")
+
+
+async def list_chats(env: Env, args: dict[str, Any]) -> Outcome:
+    """List chats filtered optionally by title substring or character_id."""
+    query = str(args.get("query") or "").strip().casefold()
+    char_id = str(args.get("character_id") or "").strip() or None
+    limit = max(1, min(200, int(args.get("limit") or 50)))
+    rows = env.ctx.chats.list_chats(char_id, limit=500)
+    if query:
+        rows = [c for c in rows if query in (c.get("title") or "").casefold()]
+    return Outcome([
+        {"id": c["id"], "title": c["title"], "character_id": c.get("character_id") or "",
+         "messages": c.get("message_count", 0), "updated_at": c.get("updated_at", "")}
+        for c in rows[:limit]
+    ])
+
+
+async def search_messages(env: Env, args: dict[str, Any]) -> Outcome:
+    """Search messages across all chats or inside one chat, returning ids, numbers, snippets, and branch status."""
+    from tavern.services import search as search_service
+
+    query = str(args.get("query") or "").strip()
+    if len(query) < 2:
+        raise ToolError("Argument 'query' must be at least 2 characters")
+    chat_id = str(args.get("chat_id") or "").strip()
+    limit = max(1, min(50, int(args.get("limit") or 20)))
+    if chat_id:
+        chat = env.ctx.chats.get_chat(chat_id)
+        path = {m["id"] for m in env.ctx.chats.active_path(chat_id)}
+        found = env.ctx.chats.search_messages(chat_id, query)[:limit]
+        return Outcome([
+            {"chat_id": chat_id, "chat_title": chat["title"], "message_id": m["id"],
+             "depth": m["depth"], "number": m["depth"] + 1, "role": m["role"],
+             "name": m.get("name") or "", "on_path": m["id"] in path,
+             "snippet": " ".join((m.get("content") or "").split())[:220]}
+            for m in found
+        ])
+    result = search_service.search(env.ctx, "chats", query, limit=limit)
+    return Outcome([
+        {"chat_id": h["chat_id"], "chat_title": h.get("chat_title") or "", "message_id": h["id"],
+         "depth": h["depth"], "number": h["depth"] + 1, "role": h.get("role") or "",
+         "name": h.get("name") or "", "on_path": bool(h.get("on_path")),
+         "snippet": h.get("snippet") or ""}
+        for h in result.get("hits", [])
+    ])
+
+
+async def open_chat(env: Env, args: dict[str, Any]) -> Outcome:
+    """Open a chat by id or title, optionally searching and jumping directly to a message in it."""
+    cid = str(args.get("chat_id") or "").strip()
+    title = str(args.get("title") or "").strip()
+    chat = _find_chat(env, chat_id=cid, title=title)
+    payload: dict[str, Any] = {"chat_id": chat["id"]}
+    message_id = str(args.get("message_id") or "").strip()
+    query = str(args.get("query") or "").strip()
+    found_info: dict[str, Any] | None = None
+    if message_id:
+        loc = _message_loc(env.ctx, message_id, chat["id"])
+        payload.update(message_id=loc["id"], depth=loc["depth"], on_path=loc["on_path"])
+        found_info = {"message_id": loc["id"], "number": loc["depth"] + 1, "on_path": loc["on_path"]}
+    elif query:
+        hits = env.ctx.chats.search_messages(chat["id"], query)
+        if not hits:
+            return Outcome({"ok": False, "chat_id": chat["id"], "chat_title": chat["title"],
+                            "note": f"Chat found, but no message matched {query!r}"})
+        best = hits[-1]
+        loc = _message_loc(env.ctx, best["id"], chat["id"])
+        payload.update(message_id=loc["id"], depth=loc["depth"], on_path=loc["on_path"])
+        found_info = {"message_id": loc["id"], "number": loc["depth"] + 1, "on_path": loc["on_path"],
+                      "matches": len(hits), "snippet": " ".join((best.get("content") or "").split())[:200]}
+    try:
+        res = await assistant_ui.request(env.ctx, "open_chat", payload)
+        return Outcome({"ok": True, "chat_id": chat["id"], "chat_title": chat["title"],
+                        "message": found_info, "state": res.get("state")})
+    except assistant_ui.NoPage as exc:
+        raise ToolError(str(exc)) from None
+
+
 async def show(env: Env, args: dict[str, Any]) -> Outcome:
     if args.get("chat_id"):
         env.ctx.chats.get_chat(str(args["chat_id"]))
@@ -628,9 +740,18 @@ async def ui_action(env: Env, args: dict[str, Any]) -> Outcome:
     action = str(args.get("action") or "").strip()
     if not action:
         raise ToolError("Argument 'action' is required")
-    payload = args.get("payload") or {}
-    if not isinstance(payload, dict):
+    payload = dict(args.get("payload") or {})
+    if not isinstance(args.get("payload") or {}, dict):
         raise ToolError("Argument 'payload' must be an object")
+    if action in ("open_chat", "scroll_to_message") and payload.get("message_id"):
+        try:
+            loc = _message_loc(env.ctx, str(payload["message_id"]), str(payload.get("chat_id") or ""))
+            payload.setdefault("depth", loc["depth"])
+            payload.setdefault("on_path", loc["on_path"])
+            if action == "open_chat":
+                payload.setdefault("chat_id", loc["chat_id"])
+        except NotFound:
+            pass
     try:
         result = await assistant_ui.request(env.ctx, action, payload)
     except assistant_ui.NoPage as exc:
@@ -653,17 +774,32 @@ async def screenshot(env: Env, args: dict[str, Any]) -> Outcome:
 
 
 TOOLS = (
+    Tool("list_chats", "List chats (newest first), optionally filtered by title substring or character_id.",
+         {"query": "optional title substring", "character_id": "optional character id", "limit": "optional max count"},
+         list_chats),
+    Tool("search_messages", "Search messages across all chats or inside one chat. Returns chat_id, chat_title, "
+         "message_id, number, role, name, on_path, snippet.",
+         {"query": "words or \"exact phrase\" (min 2 chars)", "chat_id": "optional: search only in this chat",
+          "limit": "optional max results (default 20)"}, search_messages, required=("query",)),
+    Tool("open_chat", "Open a specific chat on the page by id or title, and optionally search/jump right to a message "
+         "(loads older history automatically and preserves branch).",
+         {"chat_id": "optional exact chat id", "title": "optional chat title (substring ok)",
+          "message_id": "optional exact message id to jump to", "query": "optional phrase to find and jump to in that chat"},
+         open_chat),
     Tool("ui_state", "Read live UI state of the open page as structured JSON (screen, viewport, layout, open chat, "
-         "open dialogs/settings tab, visible interactive controls). Instant, no screenshots.", {}, ui_state),
+         "open dialogs/settings tab, visible interactive controls incl. custom Select options). Instant, no screenshots.", {}, ui_state),
     Tool("ui_action", "Control the app UI directly without screenshots: navigate, open any dialog/settings tab, "
-         "toggle device UI modes, or click/fill controls. Actions: go_home | open_chat {chat_id, message_id?} | "
-         "open_settings {tab?: main|connections|spending|prompt|lore|look|regex|pictures|plugins|skills|changes|backups} | "
-         "close_dialogs | open_character {character_id?} | open_lorebook {lorebook_id} | open_members | open_notes | "
-         "open_search | open_prompt {message_id?} | open_sheet {section: chats|characters|lorebooks|null} | "
-         "open_new_chat_picker | set_menu_mode {mode: top|side} | set_menu_folded {folded: bool} | "
-         "set_reading_mode {enabled: bool} | set_show_hidden_notes {enabled: bool} | set_composer_text {text} | "
-         "scroll_to_message {message_id} | click {slot?, aria_label?, text?, selector?} | "
-         "set_input {slot?, aria_label?, text?, selector?, value}.",
+         "toggle device UI modes/chat look, or click/fill controls. Actions: go_home | open_chat {chat_id, message_id?, depth?, on_path?} | "
+         "create_new_chat {character_id?} | open_settings {tab?: main|connections|spending|prompt|lore|look|regex|pictures|plugins|skills|changes|backups} | "
+         "close_dialogs | open_character {character_id?} | open_character_chats {character_id} | open_lorebook {lorebook_id} | "
+         "open_members | open_notes | open_search {query?, scope?: chats|assistant} | open_search_in_chat {query} | "
+         "open_prompt {message_id?} | open_branches {message_id} | open_sheet {section: chats|characters|lorebooks|null} | "
+         "open_new_chat_picker | open_plugin_window {plugin_id} | set_menu_mode {mode: top|side} | set_menu_folded {folded: bool} | "
+         "set_reading_mode {enabled: bool} | set_show_hidden_notes {enabled: bool} | set_chat_view {view: bubbles|document|''} | "
+         "set_chat_density {density: compact|roomy} | set_chat_font_size {size: 12..28|null} | "
+         "set_thinking_display {mode: folded|open|hidden} | set_message_actions {mode: menu|always} | "
+         "set_composer_text {text} | scroll_to_message {message_id, depth?, on_path?} | scroll_to_bottom | scroll_to_top | "
+         "click {slot?, aria_label?, text?, selector?} | set_input {slot?, aria_label?, text?, selector?, value}.",
          {"action": "action name", "payload": "optional object of parameters"}, ui_action, required=("action",)),
     Tool("screenshot", "Legacy screenshot tool (hidden from default prompt; use ui_state / ui_action instead).",
          {"what": "screen | phone | tablet (default screen)"}, screenshot, hidden=True),
