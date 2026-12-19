@@ -6,11 +6,12 @@ import { api } from "../core/api.js";
 import { openMenu } from "./Menu.js";
 import { askText } from "./Dialogs.js";
 
-// «gemini-3.5-flash-lite» -> «3.5-flash-lite»: the name without the family when there is a version after it
+// «gemini-3.5-flash-lite» -> «3.5-flash-lite», «anthropic/claude-sonnet-4» -> «claude-sonnet-4»
 function short(model) {
   if (!model) return "модель";
-  const m = /^[a-z]+[-_](\d.*)$/i.exec(model);
-  return m ? m[1] : model;
+  const tail = model.includes("/") ? model.slice(model.lastIndexOf("/") + 1) : model;
+  const m = /^[a-z]+[-_](\d.*)$/i.exec(tail);
+  return m ? m[1] : tail;
 }
 
 export function ModelChip({ chat, settings, onChanged, onError }) {

@@ -1022,7 +1022,7 @@ function App() {
     })) || "").trim();
     if (next && next !== current) renameChat(chatId, next);
   };
-  const topFolded = menuMode === "side" ? menuFolded : (menuFolded && Boolean(shown));
+  const topFolded = menuMode === "side" ? menuFolded : false;
   return html`
     <div class="app" data-slot="app" data-chat-open=${shown ? "true" : "false"} data-sheet=${sheet ? "open" : "closed"}
       data-menu=${menuMode} data-menu-folded=${topFolded ? "true" : "false"}>
@@ -1046,9 +1046,7 @@ function App() {
         <div class="scene" data-slot="scene" aria-hidden="true"></div>
         <div class="topbar" data-slot="topbar" data-folded=${(menuFolded && Boolean(shown)) ? "true" : "false"}
           data-home=${shown ? "false" : "true"} data-assistant-busy=${assistantBusy ? "true" : "false"}>
-          ${menuMode === "top" && !topFolded && html`<nav class="topbar-menu only-wide" data-slot="menubar" aria-label="Меню">
-            ${shown && html`<${IconButton} icon="chevron-down" label="Свернуть меню" class="fold-menu" data-slot="fold-menu"
-              onClick=${() => { setSheet(null); setMenuFolded(true); }} />`}
+          ${menuMode === "top" && html`<nav class="topbar-menu only-wide" data-slot="menubar" aria-label="Меню">
             <span class="menubar-sections">
               ${SECTIONS.map(([id, icon, label]) => html`<${IconButton} key=${id} icon=${icon} label=${label}
                 data-slot=${"menubar-" + id} aria-pressed=${sheet === id} aria-haspopup="true" aria-expanded=${sheet === id}
@@ -1062,7 +1060,7 @@ function App() {
             <${IconButton} icon="search" label="Поиск: в этом чате или во всех" data-slot="phone-folded-search" onClick=${openSearch} />
             <${IconButton} icon="settings" label="Настройки" data-slot="phone-folded-settings" onClick=${() => openSettings()} />
           </span>`}
-          ${(topFolded || menuMode === "side") && html`<span class="menu-folded only-wide" data-slot="menu-folded">
+          ${menuMode === "side" && html`<span class="menu-folded only-wide" data-slot="menu-folded">
             <${IconButton} icon="menu" label=${menuMode === "side" && !menuFolded ? "Скрыть панель" : "Развернуть меню"}
               data-slot="unfold-menu" onClick=${() => setMenuFolded(menuMode === "side" ? !menuFolded : false)} />
             <button class="brand brand-home icon-btn" data-slot="folded-home" title="На главную: чат останется в списке"
@@ -1110,7 +1108,7 @@ function App() {
           ${shown && html`<${IconButton} icon="notebook-pen" label="Заметки автора" class="only-wide"
             data-slot="notes-button" onClick=${() => setShowNotes(true)} />`}
           ${shown && html`<${MenuButton} label="Действия с чатом" class="export-chat" items=${chatMenu} />`}
-          ${menuMode === "top" && !topFolded && html`<span class="topbar-menu-right only-wide">
+          ${menuMode === "top" && html`<span class="topbar-menu-right only-wide">
             <${IconButton} icon="search" label="Поиск: в этом чате или во всех" data-slot="menubar-search" onClick=${openSearch} />
             <${IconButton} icon="wand" label=${assistantBusy ? "Помощник: есть работа" : "Помощник"}
               class=${assistantBusy ? "has-mark" : ""} data-slot="menubar-assistant"

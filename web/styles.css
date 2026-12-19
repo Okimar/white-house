@@ -266,8 +266,8 @@ body { padding-top: var(--notice-h, 0px); box-sizing: border-box; }
 .vlist { flex: 1; overflow-y: auto; overflow-anchor: none; padding: 0 var(--chat-pad-x); overscroll-behavior: contain; }
 .vitem { padding: var(--msg-gap) 0; max-width: var(--chat-width); margin: 0 auto; }
 /* the chat's model in the header (components/ModelChip.js): its own model is marked with the accent */
-.model-chip { flex: none; min-width: 0; max-width: 150px; min-height: var(--tap); padding: 0 10px; margin-left: 4px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm);
+.model-chip { display: block; flex: 0 1 auto; min-width: 0; max-width: 170px; height: var(--tap); line-height: calc(var(--tap) - 2px); padding: 0 10px; margin-left: 4px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-size: var(--text-sm);
   font-variant-numeric: tabular-nums; border-radius: var(--radius-full); }
 .model-chip.own { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); color: var(--accent); }
 /* «Собираю запрос…» over the bottom of the chat while the server builds the prompt (moves no row) */
@@ -2138,7 +2138,7 @@ a.button.icon-btn:hover { color: var(--fg); }
 .side-section .section-head > .new-btn, .side-section .section-head > button:not(.section-toggle) { flex: none; white-space: nowrap; }
 .app[data-menu="top"] .topbar { min-height: var(--menubar-h); }
 @media (min-width: 721px) {
-  .app[data-menu="top"] .topbar { padding-top: max(4px, env(safe-area-inset-top)); padding-bottom: 4px; gap: 6px; }
+  .app[data-menu="top"] .topbar { padding-top: max(4px, env(safe-area-inset-top)); padding-bottom: 4px; gap: 6px; flex-wrap: nowrap; }
   .app[data-menu="top"] .topbar[data-home="true"][data-folded="false"][data-assistant-busy="false"] { display: flex; }
 }
 .app[data-menu="top"] .sidebar { top: calc(var(--menubar-h) + 4px); }
