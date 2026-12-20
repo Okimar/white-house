@@ -733,7 +733,11 @@ function App() {
   useEffect(() => {
     // A chat restored from the last visit gets a "home" entry below it, so Back leads home, not away.
     try { if (chatId) { history.replaceState({ home: true }, ""); history.pushState({ chat: chatId }, ""); } } catch (e) { /* no history */ }
-    const onPop = (e) => { setSheet(null); setChatId(e.state && e.state.chat ? e.state.chat : null); };
+    const onPop = (e) => {
+      if (e.state && e.state.wdepth) return;
+      setSheet(null);
+      setChatId(e.state && e.state.chat ? e.state.chat : null);
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);

@@ -523,6 +523,7 @@ function branchSummary(kids, byId, id) {
 
 function CategoryBulkControls({ block, info, onSetMode, onSetChance, onOpenMobile }) {
   const [chance, setChance] = useState(null);
+  const isGroup = info.total > 1;
   const applyChance = () => {
     if (chance === null) return;
     onSetChance(block.id, chance);
@@ -531,38 +532,41 @@ function CategoryBulkControls({ block, info, onSetMode, onSetChance, onOpenMobil
   return html`
     <div class="cat-bulk cat-bulk-desktop" data-slot="category-bulk" onClick=${(e) => e.stopPropagation()}
       onPointerDown=${(e) => e.stopPropagation()}>
-      <div class="cat-mode-group" role="group" aria-label=${`Режим категории «${block.title}»`}>
+      <div class="cat-mode-group" role="group" aria-label=${isGroup ? `Режим категории «${block.title}»` : `Режим записи «${block.title}»`}>
         ${MODES.map(([id, label]) => html`<button key=${id} type="button"
           class=${"cat-mode-btn mode-" + id + (info.mode === id ? " active" : "")}
           data-slot=${"cat-mode-" + id}
           aria-pressed=${info.mode === id}
           aria-label=${`${block.title}: ${label}`}
-          title=${`${label} — для всей категории (${info.total})${info.mode === "mixed" ? " · сейчас смешанный режим" : ""}`}
+          title=${isGroup
+            ? `${label} — для всей категории (${info.total})${info.mode === "mixed" ? " · сейчас смешанный режим" : ""}`
+            : label}
           onClick=${() => onSetMode(block.id, id)}><${Ring} mode=${id} /></button>`)}
       </div>
-      <div class="cat-chance-group" title=${`Шанс (%) для всей категории (${info.total})`}>
+      <div class="cat-chance-group" title=${isGroup ? `Шанс (%) для всей категории (${info.total})` : "Шанс срабатывания (%)"}>
         <input class="num cat-chance-input" data-slot="cat-chance-input" inputmode="numeric" pattern="[0-9]*"
           placeholder=${info.chance !== null ? `${info.chance}%` : "%"}
-          aria-label=${`Шанс категории «${block.title}», %`}
+          aria-label=${isGroup ? `Шанс категории «${block.title}», %` : `Шанс записи «${block.title}», %`}
           value=${chance === null ? "" : String(chance)}
           onInput=${(e) => setChance(digitsOf(e, 100))}
           onKeyDown=${(e) => { if (e.key === "Enter") { e.preventDefault(); applyChance(); } }} />
         <button type="button" class="cat-chance-apply" data-slot="cat-chance-apply"
           disabled=${chance === null}
-          aria-label=${`Применить шанс к категории «${block.title}»`}
-          title=${`Применить шанс ко всей категории (${info.total})`}
+          aria-label=${isGroup ? `Применить шанс к категории «${block.title}»` : `Применить шанс к «${block.title}»`}
+          title=${isGroup ? `Применить шанс ко всей категории (${info.total})` : "Применить шанс"}
           onClick=${applyChance}><${Icon} name="check" size=${13} /></button>
       </div>
     </div>
     <${IconButton} icon="ellipsis" class="cat-bulk-mobile" data-slot="cat-bulk-trigger"
-      label=${`Массовые действия: ${block.title}`}
-      title=${`Режим и шанс для всей категории (${info.total})`}
+      label=${isGroup ? `Массовые действия: ${block.title}` : `Режим и шанс: ${block.title}`}
+      title=${isGroup ? `Режим и шанс для всей категории (${info.total})` : "Режим и шанс записи"}
       onClick=${(e) => { e.stopPropagation(); onOpenMobile(block); }} />
   `;
 }
 
 function CategoryBulkDialog({ block, info, onSetMode, onSetChance, onClose }) {
   const [chance, setChance] = useState(null);
+  const isGroup = info.total > 1;
   useEscape(onClose);
   const applyChance = () => {
     if (chance === null) return;
@@ -571,16 +575,16 @@ function CategoryBulkDialog({ block, info, onSetMode, onSetChance, onClose }) {
   };
   return html`<div class="overlay" ...${backdrop(onClose)}>
     <div class="dialog stack cat-bulk-dialog" data-slot="cat-bulk-dialog" role="dialog" aria-modal="true"
-      aria-label=${`Категория: ${block.title}`}>
+      aria-label=${`${isGroup ? "Категория" : "Запись"}: ${block.title}`}>
       <div class="side-head">
         <strong class="dialog-name" title=${block.title}>${block.title}</strong>
         <span class="spacer"></span>
         <${IconButton} icon="x" label="Закрыть" onClick=${onClose} />
       </div>
-      <p class="muted cat-bulk-count">Записей в категории (включая вложенные): ${info.total}${info.mode === "mixed" ? " · сейчас смешанный режим" : ""}</p>
+      ${isGroup && html`<p class="muted cat-bulk-count">Записей в категории (включая вложенные): ${info.total}${info.mode === "mixed" ? " · сейчас смешанный режим" : ""}</p>`}
       <div class="stack">
-        <span class="muted">Режим для всех записей категории</span>
-        <div class="mode-pick" role="group" aria-label="Режим категории">
+        <span class="muted">${isGroup ? "Режим для всех записей категории" : "Режим записи"}</span>
+        <div class="mode-pick" role="group" aria-label=${isGroup ? "Режим категории" : "Режим записи"}>
           ${MODES.map(([id, label]) => html`<button key=${id} type="button"
             aria-pressed=${info.mode === id}
             class=${"mode-btn mode-" + id + (info.mode === id ? " active" : "")}
@@ -588,7 +592,7 @@ function CategoryBulkDialog({ block, info, onSetMode, onSetChance, onClose }) {
         </div>
       </div>
       <div class="stack">
-        <label class="stack">Шанс срабатывания (%), для всей категории
+        <label class="stack">${isGroup ? "Шанс срабатывания (%), для всей категории" : "Шанс срабатывания (%)"}
           <div class="row">
             <input class="num grow" inputmode="numeric" pattern="[0-9]*"
               placeholder=${info.chance !== null ? String(info.chance) : "0–100"}
@@ -599,7 +603,7 @@ function CategoryBulkDialog({ block, info, onSetMode, onSetChance, onClose }) {
           </div>
         </label>
       </div>
-      <p class="hint">Отменить массовое изменение можно кнопкой «Отменить» вверху окна (Ctrl+Z).</p>
+      <p class="hint">Отменить изменение можно кнопкой «Отменить» вверху окна (Ctrl+Z).</p>
     </div>
   </div>`;
 }
@@ -607,7 +611,7 @@ function CategoryBulkDialog({ block, info, onSetMode, onSetChance, onClose }) {
 // List view: the tree as rows; a branch opens and closes with its arrow (only the top level is open at
 // first). Thousands of rows stay smooth: only the rows in view (plus a margin) are in the page.
 function TreeList({ kids, byId, selected, vectorized, open, loaded, error, onRetry, onToggle, onSelect, onCreate,
-  onBulkMode, onBulkChance }) {
+  onBulkMode, onBulkChance, onQuickSave }) {
   const box = useRef(null);
   const [view, setView] = useState({ top: 0, height: 800 });
   const [bulkBlockId, setBulkBlockId] = useState(null);
@@ -655,13 +659,16 @@ function TreeList({ kids, byId, selected, vectorized, open, loaded, error, onRet
   </${EmptyNote}></div>`;
   const first = Math.max(0, Math.floor(view.top / ROW_H) - 10);
   const last = Math.min(rows.length, Math.ceil((view.top + view.height) / ROW_H) + 10);
+  const infoFor = (b) => branchInfo.get(b.id) || { mode: b.mode || "search", chance: b.chance ?? 100, total: 1 };
+  const handleMode = (id, mode) => (branchInfo.has(id) ? onBulkMode(id, mode) : onQuickSave(id, { mode }));
+  const handleChance = (id, chance) => (branchInfo.has(id) ? onBulkChance(id, chance) : onQuickSave(id, { chance }));
   const bulkBlock = bulkBlockId ? byId.get(bulkBlockId) : null;
-  const bulkInfo = bulkBlockId ? branchInfo.get(bulkBlockId) : null;
+  const bulkInfo = bulkBlock ? infoFor(bulkBlock) : null;
   return html`<div class="tree-list" data-slot="tree-list" ref=${box}
       onScroll=${(e) => setView({ top: e.currentTarget.scrollTop, height: e.currentTarget.clientHeight })}>
     <ul class="list" style=${`height:${rows.length * ROW_H}px`}>
       ${rows.slice(first, last).map(({ b, level, count }, i) => {
-        const info = count ? branchInfo.get(b.id) : null;
+        const info = infoFor(b);
         return html`<li key=${b.id}
         class=${"tree-row" + (count ? " is-category" : "") + (selected === b.id ? " active" : "")}
         style=${`top:${(first + i) * ROW_H}px;padding-left:${level * 18}px`}>
@@ -678,14 +685,14 @@ function TreeList({ kids, byId, selected, vectorized, open, loaded, error, onRet
             ${count > 0 && html`<span class="tree-row-count">(${count})</span>`}
           </span>`}
         </button>
-        ${info && html`<${CategoryBulkControls} block=${b} info=${info}
-          onSetMode=${onBulkMode} onSetChance=${onBulkChance}
-          onOpenMobile=${(blk) => setBulkBlockId(blk.id)} />`}
+        <${CategoryBulkControls} block=${b} info=${info}
+          onSetMode=${handleMode} onSetChance=${handleChance}
+          onOpenMobile=${(blk) => setBulkBlockId(blk.id)} />
       </li>`;
       })}
     </ul>
     ${bulkBlock && bulkInfo && html`<${CategoryBulkDialog} block=${bulkBlock} info=${bulkInfo}
-      onSetMode=${onBulkMode} onSetChance=${onBulkChance} onClose=${() => setBulkBlockId(null)} />`}
+      onSetMode=${handleMode} onSetChance=${handleChance} onClose=${() => setBulkBlockId(null)} />`}
   </div>`;
 }
 
@@ -1630,7 +1637,11 @@ export function CharacterTree({ character, settings, revision = 0, onError }) {
               loaded=${loaded} error=${loadError} onRetry=${reload}
               onToggle=${toggleRow} onSelect=${setSelected} onCreate=${() => create(null)}
               onBulkMode=${(id, mode) => setModeBulk(mode, id, true)}
-              onBulkChance=${(id, chance) => setChance(chance, id, true)} />`}
+              onBulkChance=${(id, chance) => setChance(chance, id, true)}
+              onQuickSave=${async (id, patch) => {
+                const ok = await save(id, patch);
+                if (ok && patch.chance !== undefined) onNotice(`Шанс ${patch.chance}% сохранён`);
+              }} />`}
         ${selectedBlock && html`<${BlockPanel} block=${selectedBlock} path=${pathOf(selectedBlock)} book=${Boolean(character.book)}
           vectorized=${vectorized.has(selectedBlock.id)} askDelete=${!settings.skip_delete_confirm}
           hasKids=${(kids.get(selectedBlock.id) || []).length > 0} kidsCount=${(kids.get(selectedBlock.id) || []).length}
