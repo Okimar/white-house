@@ -783,10 +783,16 @@ input.num { width: 4.5em; }
 .tree-list > .list { position: relative; margin: 0; }
 .tree-list .tree-row { position: absolute; left: 0; right: 0; height: 38px; box-sizing: border-box;
   display: flex; align-items: center; gap: 4px; padding: 0 4px; border-radius: var(--radius-xs);
-  transition: background-color 100ms ease-out; }
+  overflow: hidden; transition: background-color 100ms ease-out; }
 .tree-list .tree-row:hover { background: var(--raised); }
 .tree-list .tree-row.active { background: color-mix(in srgb, var(--accent) 10%, transparent); }
-.tree-list .tree-row .item { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: start; }
+.tree-list .tree-row .item { flex: 1; min-width: 0; height: 100%; display: inline-flex; align-items: center;
+  justify-content: flex-start; gap: 6px; padding: 0 6px; white-space: nowrap; overflow: hidden; text-align: start; }
+.tree-list .tree-row .item .mode-dot { flex: none; }
+.tree-list .tree-row .tree-row-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-list .tree-row .tree-row-meta { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-xs); }
+.tree-list .tree-row .tree-row-vec { display: inline-flex; align-items: center; }
+.tree-list .tree-row .tree-row-count { font-variant-numeric: tabular-nums; }
 .tree-list .fold, .tree-list .fold-gap { flex: none; width: 32px; height: 32px; }
 .tree-list .fold { padding: 0; font-size: 1.1rem; display: inline-flex; align-items: center; justify-content: center; }
 .cat-bulk { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; }
@@ -811,6 +817,9 @@ input.num { width: 4.5em; }
 @media (pointer: coarse) {
   .tree-list .tree-row { height: 44px; }
   .tree-list .fold, .tree-list .fold-gap { width: 40px; height: 40px; }
+  .cat-chance-input.num { width: 62px; height: 32px; min-height: 32px; padding: 2px 4px; font-size: 14px !important; }
+  .cat-chance-apply { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
+  .cat-mode-btn { width: 28px; height: 28px; min-width: 28px; min-height: 28px; }
 }
 .chips { display: flex; gap: 4px; flex-wrap: wrap; }
 /* «Ещё» in the bubble panel: rare options, folded */

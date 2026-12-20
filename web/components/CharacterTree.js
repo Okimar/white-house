@@ -670,9 +670,14 @@ function TreeList({ kids, byId, selected, vectorized, open, loaded, error, onRet
               aria-label=${open.has(b.id) ? "Скрыть подпузыри" : "Показать подпузыри"}
               title=${open.has(b.id) ? "Скрыть" : "Показать"}><${Icon} name=${open.has(b.id) ? "chevron-down" : "chevron-right"} /></button>`
           : html`<span class="fold-gap"></span>`}
-        <button class="item" onClick=${() => onSelect(b.id)}><${Ring} mode=${b.mode} /> ${b.title}
-          ${vectorized.has(b.id) ? html`<span class="muted" title="векторизован"> <${Icon} name="waypoints" size=${12} /></span>` : ""}
-          ${count ? html`<span class="muted"> (${count})</span>` : ""}</button>
+        <button class="item" onClick=${() => onSelect(b.id)}>
+          <${Ring} mode=${b.mode} />
+          <span class="tree-row-title" title=${b.title}>${b.title}</span>
+          ${(vectorized.has(b.id) || count > 0) && html`<span class="tree-row-meta muted">
+            ${vectorized.has(b.id) && html`<span class="tree-row-vec" title="векторизован"><${Icon} name="waypoints" size=${12} /></span>`}
+            ${count > 0 && html`<span class="tree-row-count">(${count})</span>`}
+          </span>`}
+        </button>
         ${info && html`<${CategoryBulkControls} block=${b} info=${info}
           onSetMode=${onBulkMode} onSetChance=${onBulkChance}
           onOpenMobile=${(blk) => setBulkBlockId(blk.id)} />`}
