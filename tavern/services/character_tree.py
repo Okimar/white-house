@@ -420,27 +420,54 @@ async def unlink_blocks(ctx: AppContext, owner_id: str, a: str, b: str) -> list[
     return ctx.blocks.links([owner_id])
 
 
-async def set_chance(ctx: AppContext, owner_id: str, chance: Any, under: str | None = None) -> int:
-    """One chance for every bubble of the character, or for every sub-bubble of `under` only."""
-    owner_of(ctx, owner_id)
-    chance = _chance(chance)
+MODE_LABELS = {"always": "Всегда", "search": "По теме", "off": "Выключен"}
+
+
+def _bulk_ids(ctx: AppContext, owner_id: str, under: str | None, *, include_self: bool = False) -> list[str]:
     blocks = ctx.blocks.list(owner_id)
     if under is None:
-        ids = [b["id"] for b in blocks]
-    else:
-        if ctx.blocks.get(under)["owner_id"] != owner_id:
-            raise AppError("That bubble belongs to another character", code="bad_block")
-        children: dict[str, list[str]] = {}
-        for block in blocks:
-            children.setdefault(block["parent_id"], []).append(block["id"])
-        ids, stack = [], list(children.get(under, []))
-        while stack:
-            current = stack.pop()
-            ids.append(current)
-            stack.extend(children.get(current, []))
+        return [b["id"] for b in blocks]
+    if ctx.blocks.get(under)["owner_id"] != owner_id:
+        raise AppError("That bubble belongs to another character", code="bad_block")
+    children: dict[str | None, list[str]] = {}
+    for block in blocks:
+        children.setdefault(block["parent_id"], []).append(block["id"])
+    ids: list[str] = [under] if include_self else []
+    stack = list(children.get(under, []))
+    while stack:
+        current = stack.pop()
+        ids.append(current)
+        stack.extend(children.get(current, []))
+    return ids
+
+
+async def set_chance(ctx: AppContext, owner_id: str, chance: Any, under: str | None = None,
+                     *, include_self: bool = False) -> int:
+    """One chance for every bubble of the character/book, or for a branch (`under`)."""
+    owner_of(ctx, owner_id)
+    chance = _chance(chance)
+    ids = _bulk_ids(ctx, owner_id, under, include_self=include_self)
+    if not ids:
+        return 0
     before = [history.block_before(ctx, i) for i in ids]
     changed = ctx.blocks.set_chance(ids, chance)
     history.record(ctx, owner_id, f"Шанс {chance}% у {len(ids)} пузырей", before)
+    await _changed(ctx, owner_id)
+    return changed
+
+
+async def set_mode(ctx: AppContext, owner_id: str, mode: Any, under: str | None = None,
+                   *, include_self: bool = True) -> int:
+    """One mode (always/search/off) for every bubble of the character/book, or for a branch (`under`)."""
+    owner_of(ctx, owner_id)
+    if mode not in MODES:
+        raise AppError("mode must be always, search or off", code="bad_block")
+    ids = _bulk_ids(ctx, owner_id, under, include_self=include_self)
+    if not ids:
+        return 0
+    before = [history.block_before(ctx, i) for i in ids]
+    changed = ctx.blocks.set_mode(ids, mode)
+    history.record(ctx, owner_id, f"Режим «{MODE_LABELS[mode]}» у {len(ids)} пузырей", before)
     await _changed(ctx, owner_id)
     return changed
 

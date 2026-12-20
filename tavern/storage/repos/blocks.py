@@ -182,3 +182,15 @@ class BlockRepo:
                     (chance, now_iso(), *chunk),
                 ).rowcount
         return changed
+
+    def set_mode(self, block_ids: list[str], mode: str) -> int:
+        changed = 0
+        with self.db.transaction() as conn:
+            for start in range(0, len(block_ids), 500):
+                chunk = block_ids[start : start + 500]
+                marks = ",".join("?" * len(chunk))
+                changed += conn.execute(
+                    f"UPDATE character_blocks SET mode = ?, updated_at = ? WHERE id IN ({marks})",
+                    (mode, now_iso(), *chunk),
+                ).rowcount
+        return changed

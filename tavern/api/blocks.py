@@ -96,10 +96,24 @@ async def remove_link(request: Request) -> JSONResponse:
 
 
 async def set_chance(request: Request) -> JSONResponse:
-    """Body: {chance: 0..100, under?: block id}: every bubble, or every sub-bubble of `under`."""
+    """Body: {chance: 0..100, under?: block id, include_self?: bool}: every bubble, or a branch."""
     body = await json_body(request)
-    changed = await character_tree.set_chance(ctx_of(request), request.path_params["id"], body.get("chance"),
-                                              field(body, "under", str, default=None))
+    changed = await character_tree.set_chance(
+        ctx_of(request), request.path_params["id"], body.get("chance"),
+        field(body, "under", str, default=None),
+        include_self=field(body, "include_self", bool, default=False),
+    )
+    return JSONResponse({"changed": changed})
+
+
+async def set_mode(request: Request) -> JSONResponse:
+    """Body: {mode: always|search|off, under?: block id, include_self?: bool}: every bubble, or a branch."""
+    body = await json_body(request)
+    changed = await character_tree.set_mode(
+        ctx_of(request), request.path_params["id"], body.get("mode"),
+        field(body, "under", str, default=None),
+        include_self=field(body, "include_self", bool, default=True),
+    )
     return JSONResponse({"changed": changed})
 
 
@@ -111,6 +125,7 @@ routes = [
     Route("/characters/{id}/vectorize", vectorize, methods=["POST"]),
     Route("/characters/{id}/blocks/layout", save_layout, methods=["PUT"]),
     Route("/characters/{id}/blocks/chance", set_chance, methods=["PUT"]),
+    Route("/characters/{id}/blocks/mode", set_mode, methods=["PUT"]),
     Route("/characters/{id}/links", add_link, methods=["POST"]),
     Route("/characters/{id}/links", remove_link, methods=["DELETE"]),
     Route("/blocks/{id}", update_block, methods=["PUT"]),

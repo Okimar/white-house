@@ -19,6 +19,7 @@ import { ask } from "./Dialogs.js";
 import { EmptyNote, Pending } from "./State.js";
 import { notify } from "../core/notify.js";
 import { panelFolded, setPanelFolded, useLayout } from "../core/layout.js";
+import { backdrop, useEscape } from "../core/keys.js";
 import { buildModel, hitTest, createPainter } from "./TreeCanvas.js";
 
 const COL = 230; // map: distance between levels
@@ -336,6 +337,13 @@ function BlockPanel({ block, path, vectorized, askDelete, links, hasKids, kidsCo
   };
   // A different bubble: send what is left of the old one, then show the new one.
   useEffect(() => { setDraft(block); setWord(""); return () => { flush(); }; }, [block.id]);
+  // Reflect bulk mode/chance changes when no local edit is waiting.
+  useEffect(() => {
+    if (!pending.current) {
+      setDraft((d) => (d.id === block.id && (d.mode !== block.mode || d.chance !== block.chance)
+        ? { ...d, mode: block.mode, chance: block.chance } : d));
+    }
+  }, [block.id, block.mode, block.chance]);
   const set = (patch, now = false) => {
     setDraft((d) => {
       const next = { ...d, ...patch };
@@ -494,11 +502,115 @@ function BlockPanel({ block, path, vectorized, askDelete, links, hasKids, kidsCo
 
 const ROW_H = COARSE ? 44 : 38; // list view: 44px touch targets on coarse pointer, 38px on desktop
 
+function branchSummary(kids, byId, id) {
+  const ids = [id, ...descendants(kids, id)];
+  let mode = null;
+  let chance = null;
+  let first = true;
+  for (const bid of ids) {
+    const b = byId.get(bid);
+    if (!b) continue;
+    const m = b.mode || "search";
+    const c = b.chance ?? 100;
+    if (first) { mode = m; chance = c; first = false; }
+    else {
+      if (mode !== m) mode = "mixed";
+      if (chance !== c) chance = null;
+    }
+  }
+  return { mode: mode || "mixed", chance, total: ids.length };
+}
+
+function CategoryBulkControls({ block, info, onSetMode, onSetChance, onOpenMobile }) {
+  const [chance, setChance] = useState(null);
+  const applyChance = () => {
+    if (chance === null) return;
+    onSetChance(block.id, chance);
+    setChance(null);
+  };
+  return html`
+    <div class="cat-bulk cat-bulk-desktop" data-slot="category-bulk" onClick=${(e) => e.stopPropagation()}
+      onPointerDown=${(e) => e.stopPropagation()}>
+      <div class="cat-mode-group" role="group" aria-label=${`Режим категории «${block.title}»`}>
+        ${MODES.map(([id, label]) => html`<button key=${id} type="button"
+          class=${"cat-mode-btn mode-" + id + (info.mode === id ? " active" : "")}
+          data-slot=${"cat-mode-" + id}
+          aria-pressed=${info.mode === id}
+          aria-label=${`${block.title}: ${label}`}
+          title=${`${label} — для всей категории (${info.total})${info.mode === "mixed" ? " · сейчас смешанный режим" : ""}`}
+          onClick=${() => onSetMode(block.id, id)}><${Ring} mode=${id} /></button>`)}
+      </div>
+      <div class="cat-chance-group" title=${`Шанс (%) для всей категории (${info.total})`}>
+        <input class="num cat-chance-input" data-slot="cat-chance-input" inputmode="numeric" pattern="[0-9]*"
+          placeholder=${info.chance !== null ? `${info.chance}%` : "%"}
+          aria-label=${`Шанс категории «${block.title}», %`}
+          value=${chance === null ? "" : String(chance)}
+          onInput=${(e) => setChance(digitsOf(e, 100))}
+          onKeyDown=${(e) => { if (e.key === "Enter") { e.preventDefault(); applyChance(); } }} />
+        <button type="button" class="cat-chance-apply" data-slot="cat-chance-apply"
+          disabled=${chance === null}
+          aria-label=${`Применить шанс к категории «${block.title}»`}
+          title=${`Применить шанс ко всей категории (${info.total})`}
+          onClick=${applyChance}><${Icon} name="check" size=${13} /></button>
+      </div>
+    </div>
+    <${IconButton} icon="ellipsis" class="cat-bulk-mobile" data-slot="cat-bulk-trigger"
+      label=${`Массовые действия: ${block.title}`}
+      title=${`Режим и шанс для всей категории (${info.total})`}
+      onClick=${(e) => { e.stopPropagation(); onOpenMobile(block); }} />
+  `;
+}
+
+function CategoryBulkDialog({ block, info, onSetMode, onSetChance, onClose }) {
+  const [chance, setChance] = useState(null);
+  useEscape(onClose);
+  const applyChance = () => {
+    if (chance === null) return;
+    onSetChance(block.id, chance);
+    setChance(null);
+  };
+  return html`<div class="overlay" ...${backdrop(onClose)}>
+    <div class="dialog stack cat-bulk-dialog" data-slot="cat-bulk-dialog" role="dialog" aria-modal="true"
+      aria-label=${`Категория: ${block.title}`}>
+      <div class="side-head">
+        <strong class="dialog-name" title=${block.title}>${block.title}</strong>
+        <span class="spacer"></span>
+        <${IconButton} icon="x" label="Закрыть" onClick=${onClose} />
+      </div>
+      <p class="muted cat-bulk-count">Записей в категории (включая вложенные): ${info.total}${info.mode === "mixed" ? " · сейчас смешанный режим" : ""}</p>
+      <div class="stack">
+        <span class="muted">Режим для всех записей категории</span>
+        <div class="mode-pick" role="group" aria-label="Режим категории">
+          ${MODES.map(([id, label]) => html`<button key=${id} type="button"
+            aria-pressed=${info.mode === id}
+            class=${"mode-btn mode-" + id + (info.mode === id ? " active" : "")}
+            onClick=${() => onSetMode(block.id, id)}><${Ring} mode=${id} /> ${label}</button>`)}
+        </div>
+      </div>
+      <div class="stack">
+        <label class="stack">Шанс срабатывания (%), для всей категории
+          <div class="row">
+            <input class="num grow" inputmode="numeric" pattern="[0-9]*"
+              placeholder=${info.chance !== null ? String(info.chance) : "0–100"}
+              value=${chance === null ? "" : String(chance)}
+              onInput=${(e) => setChance(digitsOf(e, 100))}
+              onKeyDown=${(e) => { if (e.key === "Enter") { e.preventDefault(); applyChance(); } }} />
+            <button type="button" class="primary" disabled=${chance === null} onClick=${applyChance}>Применить</button>
+          </div>
+        </label>
+      </div>
+      <p class="hint">Отменить массовое изменение можно кнопкой «Отменить» вверху окна (Ctrl+Z).</p>
+    </div>
+  </div>`;
+}
+
 // List view: the tree as rows; a branch opens and closes with its arrow (only the top level is open at
 // first). Thousands of rows stay smooth: only the rows in view (plus a margin) are in the page.
-function TreeList({ kids, selected, vectorized, open, loaded, error, onRetry, onToggle, onSelect, onCreate }) {
+function TreeList({ kids, byId, selected, vectorized, open, loaded, error, onRetry, onToggle, onSelect, onCreate,
+  onBulkMode, onBulkChance }) {
   const box = useRef(null);
   const [view, setView] = useState({ top: 0, height: 800 });
+  const [bulkBlockId, setBulkBlockId] = useState(null);
   const rows = useMemo(() => {
     const out = [];
     const walk = (parent, level) => {
@@ -511,6 +623,13 @@ function TreeList({ kids, selected, vectorized, open, loaded, error, onRetry, on
     walk(null, 0);
     return out;
   }, [kids, open]);
+  const branchInfo = useMemo(() => {
+    const map = new Map();
+    for (const [parent, list] of kids.entries()) {
+      if (parent && list.length) map.set(parent, branchSummary(kids, byId, parent));
+    }
+    return map;
+  }, [kids, byId]);
   useEffect(() => {
     const el = box.current;
     if (!el) return undefined;
@@ -536,11 +655,15 @@ function TreeList({ kids, selected, vectorized, open, loaded, error, onRetry, on
   </${EmptyNote}></div>`;
   const first = Math.max(0, Math.floor(view.top / ROW_H) - 10);
   const last = Math.min(rows.length, Math.ceil((view.top + view.height) / ROW_H) + 10);
+  const bulkBlock = bulkBlockId ? byId.get(bulkBlockId) : null;
+  const bulkInfo = bulkBlockId ? branchInfo.get(bulkBlockId) : null;
   return html`<div class="tree-list" data-slot="tree-list" ref=${box}
       onScroll=${(e) => setView({ top: e.currentTarget.scrollTop, height: e.currentTarget.clientHeight })}>
     <ul class="list" style=${`height:${rows.length * ROW_H}px`}>
-      ${rows.slice(first, last).map(({ b, level, count }, i) => html`<li key=${b.id}
-        class=${"tree-row" + (selected === b.id ? " active" : "")}
+      ${rows.slice(first, last).map(({ b, level, count }, i) => {
+        const info = count ? branchInfo.get(b.id) : null;
+        return html`<li key=${b.id}
+        class=${"tree-row" + (count ? " is-category" : "") + (selected === b.id ? " active" : "")}
         style=${`top:${(first + i) * ROW_H}px;padding-left:${level * 18}px`}>
         ${count
           ? html`<button class="fold" aria-expanded=${open.has(b.id)} onClick=${() => onToggle(b.id)}
@@ -550,8 +673,14 @@ function TreeList({ kids, selected, vectorized, open, loaded, error, onRetry, on
         <button class="item" onClick=${() => onSelect(b.id)}><${Ring} mode=${b.mode} /> ${b.title}
           ${vectorized.has(b.id) ? html`<span class="muted" title="векторизован"> <${Icon} name="waypoints" size=${12} /></span>` : ""}
           ${count ? html`<span class="muted"> (${count})</span>` : ""}</button>
-      </li>`)}
+        ${info && html`<${CategoryBulkControls} block=${b} info=${info}
+          onSetMode=${onBulkMode} onSetChance=${onBulkChance}
+          onOpenMobile=${(blk) => setBulkBlockId(blk.id)} />`}
+      </li>`;
+      })}
     </ul>
+    ${bulkBlock && bulkInfo && html`<${CategoryBulkDialog} block=${bulkBlock} info=${bulkInfo}
+      onSetMode=${onBulkMode} onSetChance=${onBulkChance} onClose=${() => setBulkBlockId(null)} />`}
   </div>`;
 }
 
@@ -603,6 +732,7 @@ export function CharacterTree({ character, settings, revision = 0, onError }) {
   const [wire, setWire] = useState(null); // a line being pulled from a port: {from, port, x, y, target}
   const [linking, setLinking] = useState(null); // bubble id waiting for "the other end" of a link
   const [chanceAll, setChanceAll] = useState(null);
+  const [modeAll, setModeAll] = useState("");
   // Opened bubbles, innermost last: [{id, cam}] where cam is the camera of the space underneath.
   const [spaces, setSpaces] = useState([]);
   const spacesRef = useRef(spaces);
@@ -1104,10 +1234,19 @@ export function CharacterTree({ character, settings, revision = 0, onError }) {
       setLinks(done.links);
     } catch (err) { onError(err.message); }
   };
-  const setChance = async (chance, under = null) => {
+  const setChance = async (chance, under = null, includeSelf = false) => {
     try {
-      const { changed } = await api.put(`${base}/blocks/chance`, { chance, under });
-      onNotice(`Шанс ${chance}% у пузырей: ${changed}`);
+      const payload = { chance, under, ...(includeSelf ? { include_self: true } : {}) };
+      const { changed } = await api.put(`${base}/blocks/chance`, payload);
+      onNotice(`Шанс ${chance}% у записей: ${changed}`);
+      await reload();
+    } catch (err) { onError(err.message); }
+  };
+  const setModeBulk = async (mode, under = null, includeSelf = true) => {
+    try {
+      const label = (MODES.find(([id]) => id === mode) || [, mode])[1];
+      const { changed } = await api.put(`${base}/blocks/mode`, { mode, under, include_self: includeSelf });
+      onNotice(`Режим «${label}» у записей: ${changed}`);
       await reload();
     } catch (err) { onError(err.message); }
   };
@@ -1352,18 +1491,34 @@ export function CharacterTree({ character, settings, revision = 0, onError }) {
             : "Выберите подключение для векторов: Настройки → Промпт"}>
           ${vecBusy || vecRunning ? html`<span class="vec-spin"><${Icon} name="refresh-cw" /></span>` : html`<${Icon} name="waypoints" />`} ${vecBusy || vecRunning ? "Векторизуется…" : "Векторизовать"}</button>
         <button class="tree-tools-toggle" aria-expanded=${toolsOpen} onClick=${() => setToolsOpen(!toolsOpen)}>
-          <${Icon} name=${toolsOpen ? "chevron-down" : "chevron-right"} /> Легенда и шанс</button>
+          <${Icon} name=${toolsOpen ? "chevron-down" : "chevron-right"} /> Легенда и массово</button>
         <div class=${"tree-tools" + (toolsOpen ? " open" : "")}>
           <span class="legend muted"><${Ring} mode="always" /> всегда <${Ring} mode="search" /> по теме
             <${Ring} mode="off" /> выключен
             <span class="legend-lines" title="Цвет линии — шанс зелёного пузыря">
               ${CHANCE_BANDS.map(([min, key]) => html`<i key=${key} class=${"swatch line-" + key}></i>`)} шанс 100→0%</span>
             <span title="Ссылка между пузырями разных групп"><i class="swatch tree-refs"></i> ссылка</span></span>
-          <label class="chance-all" title="Один шанс для всех пузырей. Отменить можно кнопкой «Отменить» вверху окна">Шанс всем
-            <input class="num" inputmode="numeric" pattern="[0-9]*" placeholder="%" value=${chanceAll === null ? "" : String(chanceAll)}
-              onInput=${(e) => setChanceAll(digitsOf(e, 100))} />
-            <button disabled=${chanceAll === null}
-              onClick=${() => { setChance(chanceAll); setChanceAll(null); }}>Применить</button></label>
+          <div class="mode-all" data-slot="mode-all" role="group" aria-label="Режим всем записям"
+            title="Один режим для всех записей. Отменить можно кнопкой «Отменить» вверху окна">
+            <span>Режим всем</span>
+            <${Select} value=${modeAll} aria-label="Режим для всех записей" data-slot="mode-all-select"
+              onChange=${(e) => setModeAll(e.target.value)}>
+              <option value="">—</option>
+              ${MODES.map(([id, label]) => html`<option key=${id} value=${id}>${label}</option>`)}
+            </${Select}>
+            <button type="button" data-slot="mode-all-apply" disabled=${!modeAll}
+              onClick=${() => { setModeBulk(modeAll); setModeAll(""); }}>Применить</button>
+          </div>
+          <div class="chance-all" data-slot="chance-all" role="group" aria-label="Шанс всем записям"
+            title="Один шанс для всех пузырей. Отменить можно кнопкой «Отменить» вверху окна">
+            <span>Шанс всем</span>
+            <input class="num" inputmode="numeric" pattern="[0-9]*" placeholder="%" aria-label="Шанс для всех записей, %"
+              value=${chanceAll === null ? "" : String(chanceAll)}
+              onInput=${(e) => setChanceAll(digitsOf(e, 100))}
+              onKeyDown=${(e) => { if (e.key === "Enter" && chanceAll !== null) { e.preventDefault(); setChance(chanceAll); setChanceAll(null); } }} />
+            <button type="button" disabled=${chanceAll === null}
+              onClick=${() => { setChance(chanceAll); setChanceAll(null); }}>Применить</button>
+          </div>
         </div>
       </div>
       <div key="vecline" class="tree-vec" role="status">
@@ -1466,9 +1621,11 @@ export function CharacterTree({ character, settings, revision = 0, onError }) {
                 </button>
               </div>
             </div>`
-          : html`<${TreeList} kids=${kids} selected=${selected} vectorized=${vectorized} open=${openIds}
+          : html`<${TreeList} kids=${kids} byId=${byId} selected=${selected} vectorized=${vectorized} open=${openIds}
               loaded=${loaded} error=${loadError} onRetry=${reload}
-              onToggle=${toggleRow} onSelect=${setSelected} onCreate=${() => create(null)} />`}
+              onToggle=${toggleRow} onSelect=${setSelected} onCreate=${() => create(null)}
+              onBulkMode=${(id, mode) => setModeBulk(mode, id, true)}
+              onBulkChance=${(id, chance) => setChance(chance, id, true)} />`}
         ${selectedBlock && html`<${BlockPanel} block=${selectedBlock} path=${pathOf(selectedBlock)} book=${Boolean(character.book)}
           vectorized=${vectorized.has(selectedBlock.id)} askDelete=${!settings.skip_delete_confirm}
           hasKids=${(kids.get(selectedBlock.id) || []).length > 0} kidsCount=${(kids.get(selectedBlock.id) || []).length}

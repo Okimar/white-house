@@ -709,7 +709,7 @@ function App() {
     const outside = (e) => {
       const t = e.target;
       const el = t && (t.closest ? t : t.parentElement);
-      if (el && el.closest(".sidebar, .menubar, .topbar-menu, .topbar-menu-right, .phone-nav, .menu, .overlay, .toast, .dialog")) return;
+      if (el && el.closest(".sidebar, .menubar, .topbar-menu, .topbar-menu-right, .phone-nav, .menu, .select-list, #select-host, #suggest-host, .overlay, .toast, .dialog")) return;
       setSheet(null);
     };
     document.addEventListener("pointerdown", outside, true);

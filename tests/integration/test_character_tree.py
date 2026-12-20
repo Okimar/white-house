@@ -250,6 +250,48 @@ async def test_free_bubbles_links_and_chance_over_http(client, ctx, fake_llm):
     assert len(seen) >= 6
 
 
+async def test_bulk_mode_and_chance_include_self_for_lorebooks(client):
+    book = (await client.post("/api/lorebooks", json={"name": "World"})).json()
+    bid = book["id"]
+    cat = (await client.post(f"/api/lorebooks/{bid}/blocks", json={"title": "Локации", "mode": "search"})).json()
+    sub = (await client.post(f"/api/lorebooks/{bid}/blocks",
+                             json={"title": "Таверна", "content": "Тёплый очаг.", "parent_id": cat["id"], "mode": "search"})).json()
+    leaf = (await client.post(f"/api/lorebooks/{bid}/blocks",
+                              json={"title": "Кухня", "content": "Хлеб.", "parent_id": sub["id"], "mode": "search"})).json()
+    other = (await client.post(f"/api/lorebooks/{bid}/blocks",
+                               json={"title": "Правила", "content": "Закон.", "mode": "always"})).json()
+
+    bad = await client.put(f"/api/lorebooks/{bid}/blocks/mode", json={"mode": "bogus"})
+    assert bad.status_code == 400 and bad.json()["error"]["code"] == "bad_block"
+
+    # Category mode switch includes the category block itself and all descendants, leaving other branches alone.
+    off_cat = await client.put(f"/api/lorebooks/{bid}/blocks/mode", json={"mode": "off", "under": cat["id"]})
+    assert off_cat.status_code == 200 and off_cat.json() == {"changed": 3}
+    modes = {b["id"]: b["mode"] for b in (await client.get(f"/api/lorebooks/{bid}/blocks")).json()["blocks"]}
+    assert modes[cat["id"]] == "off" and modes[sub["id"]] == "off" and modes[leaf["id"]] == "off"
+    assert modes[other["id"]] == "always"
+
+    # Category chance with include_self=True updates category + all descendants.
+    ch_cat = await client.put(f"/api/lorebooks/{bid}/blocks/chance",
+                              json={"chance": 35, "under": cat["id"], "include_self": True})
+    assert ch_cat.status_code == 200 and ch_cat.json() == {"changed": 3}
+    chances = {b["id"]: b["chance"] for b in (await client.get(f"/api/lorebooks/{bid}/blocks")).json()["blocks"]}
+    assert chances[cat["id"]] == 35 and chances[sub["id"]] == 35 and chances[leaf["id"]] == 35
+    assert chances[other["id"]] == 100
+
+    # Book-wide mode switch updates every entry.
+    all_always = await client.put(f"/api/lorebooks/{bid}/blocks/mode", json={"mode": "always"})
+    assert all_always.status_code == 200 and all_always.json() == {"changed": 4}
+    modes2 = {b["id"]: b["mode"] for b in (await client.get(f"/api/lorebooks/{bid}/blocks")).json()["blocks"]}
+    assert all(m == "always" for m in modes2.values())
+
+    # Undo restores previous modes cleanly.
+    undone = (await client.post(f"/api/lorebooks/{bid}/undo")).json()["undone"]
+    assert undone is not None
+    modes3 = {b["id"]: b["mode"] for b in (await client.get(f"/api/lorebooks/{bid}/blocks")).json()["blocks"]}
+    assert modes3[cat["id"]] == "off" and modes3[other["id"]] == "always"
+
+
 async def test_st_entry_chance_comes_in_and_goes_back(client):
     card = {"spec": "chara_card_v2", "spec_version": "2.0", "data": {
         "name": "Lia", "description": "x", "character_book": {"entries": [

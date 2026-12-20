@@ -663,7 +663,8 @@ button.link:hover:not(:disabled) { text-decoration: underline; }
 .tree-nest-check { font-size: var(--text-xs); color: var(--text2); }
 .tree-hint { padding: 8px 12px; border-radius: var(--radius-sm); background: var(--dialog-bg); border: 1px dashed var(--accent); }
 .tree-hint.done { border-style: solid; border-color: var(--success); }
-.chance-all { display: inline-flex; align-items: center; gap: 4px; }
+.chance-all, .mode-all { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.mode-all .select-btn, .mode-all select { min-width: 108px; }
 input.num { width: 4.5em; }
 .tree-group { position: absolute; border-radius: 22px; border: 2px dashed var(--mode-color, var(--line)); background: color-mix(in srgb, var(--mode-color, var(--line)) 7%, transparent); }
 .bubble { position: absolute; left: 0; top: 0; width: 168px; height: 46px; display: flex; align-items: center; gap: 6px; padding: 0 12px;
@@ -788,6 +789,25 @@ input.num { width: 4.5em; }
 .tree-list .tree-row .item { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: start; }
 .tree-list .fold, .tree-list .fold-gap { flex: none; width: 32px; height: 32px; }
 .tree-list .fold { padding: 0; font-size: 1.1rem; display: inline-flex; align-items: center; justify-content: center; }
+.cat-bulk { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; }
+.cat-mode-group { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--line);
+  border-radius: var(--radius-sm); background: var(--panel); }
+.cat-mode-btn { width: 26px; height: 26px; min-width: 26px; min-height: 26px; padding: 0; border: 1px solid transparent;
+  border-radius: var(--radius-xs); background: transparent; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.cat-mode-btn .mode-dot { width: 10px; height: 10px; }
+.cat-mode-btn:hover { background: var(--raised); }
+.cat-mode-btn.active { border-color: var(--mode-color, var(--accent)); background: color-mix(in srgb, var(--mode-color, var(--accent)) 18%, var(--panel)); }
+.cat-chance-group { display: inline-flex; align-items: center; gap: 3px; }
+.cat-chance-input.num { width: 54px; height: 28px; min-height: 28px; padding: 2px 6px; font-size: var(--text-xs); text-align: center; }
+.cat-chance-apply { width: 28px; height: 28px; min-width: 28px; min-height: 28px; padding: 0; border-radius: var(--radius-xs); }
+.tree-list .tree-row .cat-bulk-mobile { display: none; flex: none; margin-left: auto; }
+.cat-bulk-dialog { width: min(380px, calc(100vw - 24px)); }
+.cat-bulk-count { margin: 0; font-size: var(--text-sm); }
+.mode-pick .mode-btn.active { border-color: var(--mode-color, var(--accent)); background: color-mix(in srgb, var(--mode-color, var(--accent)) 14%, var(--panel)); font-weight: 600; }
+@media (max-width: 720px) {
+  .tree-list .tree-row .cat-bulk-desktop { display: none; }
+  .tree-list .tree-row .cat-bulk-mobile { display: inline-flex; }
+}
 @media (pointer: coarse) {
   .tree-list .tree-row { height: 44px; }
   .tree-list .fold, .tree-list .fold-gap { width: 40px; height: 40px; }

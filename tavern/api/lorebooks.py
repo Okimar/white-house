@@ -118,6 +118,7 @@ routes = [
     Route("/lorebooks/{id}/vectorize", blocks_api.vectorize, methods=["POST"]),
     Route("/lorebooks/{id}/blocks/layout", blocks_api.save_layout, methods=["PUT"]),
     Route("/lorebooks/{id}/blocks/chance", blocks_api.set_chance, methods=["PUT"]),
+    Route("/lorebooks/{id}/blocks/mode", blocks_api.set_mode, methods=["PUT"]),
     Route("/lorebooks/{id}/links", blocks_api.add_link, methods=["POST"]),
     Route("/lorebooks/{id}/links", blocks_api.remove_link, methods=["DELETE"]),
     Route("/lorebooks/{id}/history", characters_api.character_history, methods=["GET"]),
